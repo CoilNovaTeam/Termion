@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import type { AuthMethod, SecretStatus } from '@shared/types'
+import { nodeMark } from '@shared/marks'
+import type { AuthMethod, SecretStatus, ServerMark } from '@shared/types'
 import { findSession, folders } from '@shared/tree'
 import { normalizeHost, normalizeKeyPath, normalizeName, normalizePort, normalizeUsername } from '@shared/validate'
 import { api, errorText } from '../../api'
 import { closeDialog, openSession, saveSession, toast, type PasswordChange } from '../../store/actions'
 import { useApp } from '../../store/app'
 import { Icon } from '../Icon'
+import { MarkPicker } from '../marks'
 import { Modal } from './Modal'
 
 interface FormState {
@@ -41,6 +43,9 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
   const [folder, setFolder] = useState(parentId ?? '')
   const macros = useApp((s) => s.macros)
   const [onConnect, setOnConnect] = useState(existing?.onConnect ?? '')
+  const [mark, setMark] = useState<ServerMark | 'none' | undefined>(existing?.mark)
+  // Метка, которая достанется от выбранной папки (и папок над ней).
+  const inherited = folder ? nodeMark(tree, folder) : null
   const [secret, setSecret] = useState<SecretStatus | null>(null)
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
@@ -95,7 +100,7 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
       const id = await saveSession(
         editId,
         folder || null,
-        { name: normalizeName(form.name) ?? host, host, port, username, auth: form.auth, keyPath, onConnect: macros.some((m) => m.id === onConnect) ? onConnect : '' },
+        { name: normalizeName(form.name) ?? host, host, port, username, auth: form.auth, keyPath, onConnect: macros.some((m) => m.id === onConnect) ? onConnect : '', mark: mark === 'none' && !inherited ? undefined : mark },
         passwordChange()
       )
       closeDialog()
@@ -265,7 +270,7 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
             </div>
             {show('keyPath') && <span className="err">{errors.keyPath}</span>}
             <span className="hint-text">
-              Пусто — Termion попробует ~/.ssh/id_ed25519, id_ecdsa и id_rsa. Подходят ключи OpenSSH и PuTTY (.ppk). Если ключ не подойдёт, Termion предложит войти по паролю.
+              Пусто — Termion попробует ~/.ssh/id_ed25519, id_ecdsa и id_rsa. Подходят ключи OpenSSH и .ppk. Если ключ не подойдёт, Termion предложит войти по паролю.
             </span>
           </div>
         )}
@@ -278,6 +283,15 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
             </span>
           </p>
         )}
+
+        <div className="fld">
+          <span className="fld-label">Метка</span>
+          <MarkPicker value={mark} inherited={inherited} onChange={setMark} />
+          <span className="hint-text">
+            Цветная полоска у сессии и на вкладке, рамка вокруг терминала. На боевом сервере Termion переспросит перед вставкой
+            нескольких строк и запуском макроса.
+          </span>
+        </div>
 
         <label className="fld">
           <span className="fld-label">После входа выполнить</span>

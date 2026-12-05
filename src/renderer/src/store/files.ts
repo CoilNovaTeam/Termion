@@ -22,7 +22,7 @@ import {
   updateSettings
 } from './actions'
 import { filesTabId, getState, isEditor, isTerminal, setState, type EditorTab, type FilesView, type TerminalTab } from './app'
-import { openFile } from './editors'
+import { openFile, recentFilesMoved } from './editors'
 
 export const isDirLike = (e: RemoteEntry): boolean => e.type === 'dir' || (e.type === 'link' && e.target === 'dir')
 
@@ -478,6 +478,7 @@ function afterRename(tabId: string, from: string, to: string): void {
       return { ...t, path, title: baseName(path) } satisfies EditorTab
     })
   }))
+  recentFilesMoved(tabId, from, to)
 }
 
 function countText(entries: RemoteEntry[]): string {
@@ -560,6 +561,7 @@ function afterRemove(tabId: string, path: string): void {
     .tabs.filter((t) => isEditor(t) && t.ownerId === tabId && isWithin(t.path, path) && !t.dirty)
     .map((t) => t.id)
   if (clean.length) closeTabsNow(clean)
+  recentFilesMoved(tabId, path, null)
 }
 
 // ---------- перемещение ----------
@@ -728,6 +730,31 @@ export function uploadDropped(tabId: string, dir: string, files: FileList): void
     return
   }
   void upload(tabId, dir, { kind: 'paths', paths })
+}
+
+/** Папка, куда положить файлы, брошенные в терминал: текущая папка оболочки, иначе папка дерева. */
+export function terminalDir(tabId: string): string | null {
+  const view = getState().files[tabId]
+  return terminalTab(tabId)?.cwd ?? view?.root ?? view?.home ?? null
+}
+
+/** Файлы из Проводника брошены прямо в терминал — загрузить в текущую папку. */
+export async function dropToTerminal(tabId: string, files: FileList): Promise<void> {
+  const connId = liveConn(tabId)
+  if (!connId) {
+    toast('Нет подключения — переподключитесь (Ctrl+Shift+R)', 'error')
+    return
+  }
+  let dir = terminalDir(tabId)
+  if (!dir) {
+    try {
+      dir = await api.sftp.home(connId)
+    } catch (err) {
+      toast(errorText(err), 'error', 6000)
+      return
+    }
+  }
+  uploadDropped(tabId, dir, files)
 }
 
 const transferTimers = new Map<string, ReturnType<typeof setTimeout>>()

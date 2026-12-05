@@ -8,14 +8,19 @@ import type {
   LocalShell,
   Macro,
   MacroScope,
+  MonitorPoint,
+  MonitorServer,
   PromptRequest,
+  RecentFile,
   RemoteEntry,
   RemoteFileMeta,
   ServerStats,
   Settings,
   TextEncodingId,
   TransferJob,
-  TreeNode
+  TreeNode,
+  TunnelStatus,
+  UsageMap
 } from '@shared/types'
 import { DEFAULT_SETTINGS } from '@shared/validate'
 import type { IconName } from '../components/Icon'
@@ -104,9 +109,17 @@ export type DialogState =
       message: string
       confirmLabel: string
       danger?: boolean
+      /** Значок в заголовке (по умолчанию — корзина для опасных действий, иначе «i»). */
+      icon?: IconName
+      /** Что именно будет отправлено (вставка, макрос) — показывается моноширинным блоком. */
+      preview?: string
       onConfirm: () => void | Promise<void>
+      /** Отказались (Отмена, Esc, закрыли окно). */
+      onCancel?: () => void
     }
   | { type: 'settings' }
+  /** Справка по горячим клавишам (F1). */
+  | { type: 'hotkeys' }
   /** Несохранённые файлы перед закрытием вкладок. */
   | { type: 'unsaved'; dirtyIds: string[]; closeIds: string[] }
   /** Файл изменили или удалили на сервере после открытия. */
@@ -117,6 +130,8 @@ export type DialogState =
   | { type: 'macro'; editId: string | null; scope?: MacroScope }
   /** Перемещение файлов перетаскиванием внутри дерева. */
   | { type: 'move'; tabId: string; paths: string[]; dir: string }
+  /** Туннели сессии: список, включение, добавление. */
+  | { type: 'tunnels'; sessionId: string }
 
 export interface MenuItem {
   label: string
@@ -142,6 +157,14 @@ export interface Toast {
   id: number
   text: string
   kind: 'info' | 'success' | 'error'
+  /** Кнопка в уведомлении («Перейти»). */
+  action?: { label: string; run: () => void }
+}
+
+/** Несколько терминалов рядом. broadcast — ввод с клавиатуры идёт во все сразу. */
+export interface SplitState {
+  ids: string[]
+  broadcast: boolean
 }
 
 export interface AppState {
@@ -151,9 +174,10 @@ export interface AppState {
   tree: TreeNode[]
   selectedId: string | null
   filter: string
-  /** Какая панель открыта слева в раскладке «Как в MobaXterm». */
+  /** Какая панель открыта слева в раскладке «Кнопки сверху». */
   side: 'sessions' | 'files'
   tabs: Tab[]
+  /** null — на экране обзор серверов (стартовый экран). */
   activeTabId: string | null
   files: Record<string, FilesView>
   transfers: TransferJob[]
@@ -164,6 +188,23 @@ export interface AppState {
   cpuHistory: Record<string, number[]>
   /** Открыта ли сводка о сервере активной вкладки. */
   serverPanel: boolean
+  /** Обзор серверов: состояние и графики по id сессии. */
+  monitor: Record<string, MonitorServer>
+  monitorHistory: Record<string, MonitorPoint[]>
+  /** Когда подключались к сессиям — для «частых» и «недавних». */
+  usage: UsageMap
+  /** Недавно открытые файлы на серверах (для Ctrl+P). */
+  recentFiles: RecentFile[]
+  /** Терминалы рядом (2–4); null — по одному. */
+  split: SplitState | null
+  /** Во вкладке открыт поиск по выводу терминала (id вкладки). */
+  termSearch: string | null
+  /** Открыта палитра команд (Ctrl+P). */
+  palette: boolean
+  /** Туннели подключений: connId → id туннеля → состояние. */
+  tunnels: Record<string, Record<string, TunnelStatus>>
+  /** Во вкладке, которая не на экране, завершилась долгая команда. */
+  badges: Record<string, true>
   /** Терминалы компьютера, найденные при запуске. */
   shells: LocalShell[]
   macros: Macro[]
@@ -193,6 +234,15 @@ export const useApp = create<AppState>(() => ({
   statsErrors: {},
   cpuHistory: {},
   serverPanel: false,
+  monitor: {},
+  monitorHistory: {},
+  usage: {},
+  recentFiles: [],
+  split: null,
+  termSearch: null,
+  palette: false,
+  tunnels: {},
+  badges: {},
   shells: [],
   macros: [],
   macroRuns: {},

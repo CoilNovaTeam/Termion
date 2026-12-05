@@ -1,14 +1,14 @@
 // Встроенный редактор: открытие файлов с сервера, сохранение, конфликты и перечитывание.
 
-import { baseName } from '@shared/remotePath'
+import { baseName, isWithin, rebase } from '@shared/remotePath'
 import { newId } from '@shared/tree'
-import type { EolId, TextEncodingId } from '@shared/types'
+import type { EolId, RecentFile, TextEncodingId } from '@shared/types'
 import { api, errorText } from '../api'
 import { detectLanguage } from '../editor/languages'
 import * as editors from '../editor/registry'
 import { formatSize } from '../format'
 import { activateTab, addTab, closeDialog, closeTabsNow, confirmAction, openDialog, patchTab, tabById, terminalTab, toast, updateSettings } from './actions'
-import { getState, isEditor, type EditorTab } from './app'
+import { getState, isEditor, setState, type EditorTab } from './app'
 
 export const editorTab = (id: string): EditorTab | undefined => {
   const tab = tabById(id)
@@ -21,6 +21,7 @@ export function findEditor(ownerId: string, path: string): EditorTab | undefined
 
 /** Открыть файл во вкладке редактора (или перейти к уже открытой). */
 export function openFile(ownerId: string, path: string): void {
+  rememberFile(ownerId, path)
   const existing = findEditor(ownerId, path)
   if (existing) {
     activateTab(existing.id)
@@ -50,6 +51,40 @@ export function openFile(ownerId: string, path: string): void {
   }
   addTab(tab)
   void loadFile(tab.id)
+}
+
+/** Запомнить файл для быстрого перехода (Ctrl+P): только путь и сессию. */
+function rememberFile(ownerId: string, path: string): void {
+  const owner = terminalTab(ownerId)
+  if (!owner || owner.local) return
+  const sessionId = owner.sessionId
+  api.usage.addFile(sessionId, path)
+  setState((s) => ({
+    recentFiles: [{ sessionId, path, at: Date.now() }, ...s.recentFiles.filter((f) => f.sessionId !== sessionId || f.path !== path)].slice(0, 40)
+  }))
+}
+
+/** Файл или папку на сервере переименовали/переместили (to) или удалили (null): недавние файлы — следом. */
+export function recentFilesMoved(ownerId: string, from: string, to: string | null): void {
+  const owner = terminalTab(ownerId)
+  if (!owner || owner.local) return
+  const sessionId = owner.sessionId
+  api.usage.moveFiles(sessionId, from, to)
+  setState((s) => {
+    const seen = new Set<string>()
+    const recentFiles: RecentFile[] = []
+    for (const f of s.recentFiles) {
+      const inside = f.sessionId === sessionId && isWithin(f.path, from)
+      if (inside && !to) continue
+      const path = inside && to ? rebase(f.path, from, to) : f.path
+      const key = `${f.sessionId}
+${path}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      recentFiles.push(path === f.path ? f : { ...f, path })
+    }
+    return { recentFiles }
+  })
 }
 
 function ownerConn(tab: EditorTab): string | null {

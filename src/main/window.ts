@@ -1,17 +1,30 @@
 // Главное окно: создание, запоминание размеров и положения, цвета системных кнопок.
 
-import { BrowserWindow, screen, type Rectangle } from 'electron'
+import { BrowserWindow, nativeTheme, screen, type Rectangle } from 'electron'
+import { release } from 'node:os'
 import { join } from 'node:path'
-import type { ThemeId } from '@shared/types'
+import { resolveTheme, THEMES } from '@shared/themes'
+import type { Settings } from '@shared/types'
 import { JsonFile } from './store/jsonFile'
 
 export const TITLEBAR_HEIGHT = 36
 
-/** Цвета заголовка окна и фона до загрузки интерфейса (совпадают с темами в CSS). */
-const CHROME: Record<ThemeId, { titlebar: string; symbol: string; background: string }> = {
-  graphite: { titlebar: '#0f1114', symbol: '#a2abb5', background: '#131518' },
-  classic: { titlebar: '#c9d0d8', symbol: '#1b222a', background: '#d5dbe2' },
-  light: { titlebar: '#eceef2', symbol: '#1d2330', background: '#f3f4f7' }
+/** Что из настроек влияет на рамку окна. */
+export type WindowLook = Pick<Settings, 'theme' | 'systemThemes' | 'glass'>
+
+/** Полупрозрачный фон окна (Mica) есть в Windows 11 22H2 и новее. */
+export function glassSupported(): boolean {
+  if (process.platform !== 'win32') return false
+  return Number(release().split('.')[2] ?? 0) >= 22621
+}
+
+/** Включён ли сейчас полупрозрачный фон у главного окна. */
+let glassOn = false
+
+/** Цвета заголовка окна и фона до загрузки интерфейса — из действующей темы. */
+function chrome(look: WindowLook) {
+  const theme = THEMES[resolveTheme(look, nativeTheme.shouldUseDarkColors)]
+  return { ...theme.chrome, glass: look.glass && glassSupported() }
 }
 
 interface WindowState {
@@ -95,19 +108,31 @@ export class WindowStateKeeper {
   }
 }
 
-export function applyWindowTheme(win: BrowserWindow, theme: ThemeId): void {
+export function applyWindowTheme(win: BrowserWindow, look: WindowLook): void {
   if (win.isDestroyed()) return
-  const c = CHROME[theme]
-  win.setBackgroundColor(c.background)
+  // Системные меню, полосы прокрутки и оттенок Mica — светлые или тёмные, как тема.
+  const source = look.theme === 'system' ? 'system' : THEMES[look.theme].dark ? 'dark' : 'light'
+  if (nativeTheme.themeSource !== source) nativeTheme.themeSource = source
+  const c = chrome(look)
+  if (c.glass !== glassOn) {
+    try {
+      // «auto» — как у обычного окна Windows; «mica» — фон рабочего стола просвечивает сквозь окно.
+      win.setBackgroundMaterial(c.glass ? 'mica' : 'auto')
+      glassOn = c.glass
+    } catch {
+      // старая Windows — без полупрозрачности
+    }
+  }
+  win.setBackgroundColor(c.glass ? '#00000000' : c.background)
   try {
-    win.setTitleBarOverlay({ color: c.titlebar, symbolColor: c.symbol, height: TITLEBAR_HEIGHT })
+    win.setTitleBarOverlay({ color: c.glass ? '#00000000' : c.titlebar, symbolColor: c.symbol, height: TITLEBAR_HEIGHT })
   } catch {
     // на платформах без overlay — не страшно
   }
 }
 
 export interface CreateWindowOptions {
-  theme: ThemeId
+  look: WindowLook
   state: WindowStateKeeper
   preload: string
   icon: string
@@ -115,7 +140,10 @@ export interface CreateWindowOptions {
 }
 
 export function createMainWindow(opts: CreateWindowOptions): BrowserWindow {
-  const c = CHROME[opts.theme]
+  const source = opts.look.theme === 'system' ? 'system' : THEMES[opts.look.theme].dark ? 'dark' : 'light'
+  nativeTheme.themeSource = source
+  const c = chrome(opts.look)
+  glassOn = c.glass
   const win = new BrowserWindow({
     ...opts.state.bounds(),
     minWidth: 760,
@@ -123,9 +151,10 @@ export function createMainWindow(opts: CreateWindowOptions): BrowserWindow {
     show: false,
     title: 'Termion',
     icon: opts.icon,
-    backgroundColor: c.background,
+    backgroundColor: c.glass ? '#00000000' : c.background,
+    ...(c.glass ? { backgroundMaterial: 'mica' as const } : {}),
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: c.titlebar, symbolColor: c.symbol, height: TITLEBAR_HEIGHT },
+    titleBarOverlay: { color: c.glass ? '#00000000' : c.titlebar, symbolColor: c.symbol, height: TITLEBAR_HEIGHT },
     webPreferences: {
       preload: opts.preload,
       sandbox: true,

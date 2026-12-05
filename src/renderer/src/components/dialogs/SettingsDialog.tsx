@@ -1,41 +1,62 @@
 import type { CSSProperties } from 'react'
+import { THEME_IDS, THEMES, type ThemeDef } from '@shared/themes'
 import type { CursorStyle, LayoutId, Settings, TerminalFont, ThemeId } from '@shared/types'
 import { api } from '../../api'
+import { plural } from '../../format'
 import { closeDialog, updateSettings } from '../../store/actions'
 import { useApp } from '../../store/app'
 import { FONT_LABELS } from '../../terminal/themes'
 import { Icon, Logo } from '../Icon'
 import { Modal } from './Modal'
 
-const THEMES: { id: ThemeId; label: string; title: string; panel: string; term: string; accent: string; line: string }[] = [
-  { id: 'graphite', label: 'Графит', title: '#0f1114', panel: '#171a1e', term: '#0e1013', accent: '#3fb6a8', line: '#d6dce2' },
-  { id: 'classic', label: 'Классика', title: '#c9d0d8', panel: '#eef1f4', term: '#1e1e1e', accent: '#2b6cd4', line: '#ececec' },
-  { id: 'light', label: 'Светлая', title: '#eceef2', panel: '#fafbfc', term: '#ffffff', accent: '#5b5ce6', line: '#262b36' }
-]
-
 const LAYOUTS: { id: LayoutId; label: string }[] = [
   { id: 'stacked', label: 'Слева стопкой' },
-  { id: 'classic', label: 'Как в MobaXterm' },
+  { id: 'classic', label: 'Кнопки сверху' },
   { id: 'ide', label: 'Файлы справа' }
 ]
 
 const box = (style: CSSProperties): CSSProperties => ({ position: 'absolute', borderRadius: 2, ...style })
 
-function ThemePreview({ t }: { t: (typeof THEMES)[number] }) {
+/** Схематичное окно в цветах темы: заголовок, список сессий, терминал. */
+function ThemeArt({ theme, accent, style }: { theme: ThemeDef; accent: string; style?: CSSProperties }) {
+  const v = theme.vars
+  const line = theme.terminal.foreground
   return (
-    <div className="preview" style={{ background: t.panel }}>
-      <div style={box({ left: 0, right: 0, top: 0, height: 9, background: t.title, borderRadius: 0 })} />
-      <div style={box({ left: 6, top: 15, width: 22, height: 4, background: t.accent, opacity: 0.8 })} />
-      <div style={box({ left: 6, top: 23, width: 28, height: 4, background: t.line, opacity: 0.35 })} />
-      <div style={box({ left: 6, top: 31, width: 18, height: 4, background: t.line, opacity: 0.35 })} />
-      <div style={box({ left: 40, right: 0, top: 9, bottom: 0, background: t.term, borderRadius: 0 })} />
-      <div style={box({ left: 46, top: 16, width: 34, height: 4, background: t.accent })} />
-      <div style={box({ left: 46, top: 25, width: 52, height: 4, background: t.line, opacity: 0.55 })} />
-      <div style={box({ left: 46, top: 34, width: 40, height: 4, background: t.line, opacity: 0.55 })} />
-      <div style={box({ left: 46, top: 43, width: 6, height: 7, background: t.accent })} />
+    <div style={{ position: 'absolute', inset: 0, background: v['bg-panel'], ...style }}>
+      <div style={box({ left: 0, right: 0, top: 0, height: 9, background: v['bg-title'], borderRadius: 0 })} />
+      <div style={box({ left: 6, top: 15, width: 22, height: 4, background: accent, opacity: 0.8 })} />
+      <div style={box({ left: 6, top: 23, width: 28, height: 4, background: v.text, opacity: 0.3 })} />
+      <div style={box({ left: 6, top: 31, width: 18, height: 4, background: v.text, opacity: 0.3 })} />
+      <div style={box({ left: 40, right: 0, top: 9, bottom: 0, background: theme.terminal.background, borderRadius: 0 })} />
+      <div style={box({ left: 46, top: 16, width: 30, height: 4, background: theme.terminal.green })} />
+      <div style={box({ left: 46, top: 25, width: 48, height: 4, background: line, opacity: 0.55 })} />
+      <div style={box({ left: 46, top: 34, width: 36, height: 4, background: line, opacity: 0.55 })} />
+      <div style={box({ left: 46, top: 43, width: 6, height: 7, background: accent })} />
     </div>
   )
 }
+
+/** Карточка «Как в Windows»: слева дневная тема, справа ночная. */
+function SystemArt({ light, dark, accent }: { light: ThemeDef; dark: ThemeDef; accent: string | null }) {
+  return (
+    <>
+      <ThemeArt theme={light} accent={accent ?? light.vars.accent} />
+      <ThemeArt theme={dark} accent={accent ?? dark.vars.accent} style={{ clipPath: 'polygon(58% 0, 100% 0, 100% 100%, 42% 100%)' }} />
+    </>
+  )
+}
+
+/** Готовые цвета акцента. Любой другой — через палитру Windows. */
+const ACCENTS: { color: string; label: string }[] = [
+  { color: '#2fb3a3', label: 'Бирюзовый' },
+  { color: '#3d8bff', label: 'Синий' },
+  { color: '#8a6cff', label: 'Фиолетовый' },
+  { color: '#e0569b', label: 'Розовый' },
+  { color: '#e5534b', label: 'Красный' },
+  { color: '#f08c2e', label: 'Оранжевый' },
+  { color: '#e3b23c', label: 'Жёлтый' },
+  { color: '#52b35a', label: 'Зелёный' }
+]
 
 function LayoutPreview({ id }: { id: LayoutId }) {
   const part = (style: CSSProperties, accent = false): CSSProperties =>
@@ -68,12 +89,35 @@ function LayoutPreview({ id }: { id: LayoutId }) {
   )
 }
 
+function ThemeSelect({ value, onChange }: { value: ThemeId; onChange: (id: ThemeId) => void }) {
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value as ThemeId)}>
+      <optgroup label="Светлые">
+        {THEME_IDS.filter((id) => !THEMES[id].dark).map((id) => (
+          <option key={id} value={id}>
+            {THEMES[id].label}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="Тёмные">
+        {THEME_IDS.filter((id) => THEMES[id].dark).map((id) => (
+          <option key={id} value={id}>
+            {THEMES[id].label}
+          </option>
+        ))}
+      </optgroup>
+    </select>
+  )
+}
+
 export function SettingsDialog() {
   const settings = useApp((s) => s.settings)
   const info = useApp((s) => s.info)
   const term = settings.terminal
   const shells = useApp((s) => s.shells)
   const setTerm = (patch: Partial<Settings['terminal']>) => updateSettings((s) => ({ ...s, terminal: { ...s.terminal, ...patch } }))
+  const dash = settings.dashboard
+  const setDash = (patch: Partial<Settings['dashboard']>) => updateSettings((s) => ({ ...s, dashboard: { ...s.dashboard, ...patch } }))
 
   return (
     <Modal
@@ -90,17 +134,108 @@ export function SettingsDialog() {
       <div className="settings">
         <section>
           <h4>Тема</h4>
-          <div className="cards">
-            {THEMES.map((t) => (
-              <button key={t.id} className={`card${settings.theme === t.id ? ' on' : ''}`} onClick={() => updateSettings((s) => ({ ...s, theme: t.id }))}>
-                <ThemePreview t={t} />
-                <span className="label">
-                  {t.label}
-                  {settings.theme === t.id && <Icon name="check" size={14} />}
-                </span>
-              </button>
-            ))}
+          <div className="cards themes">
+            <button className={`card${settings.theme === 'system' ? ' on' : ''}`} onClick={() => updateSettings((s) => ({ ...s, theme: 'system' }))}>
+              <div className="preview">
+                <SystemArt light={THEMES[settings.systemThemes.light]} dark={THEMES[settings.systemThemes.dark]} accent={settings.accent} />
+              </div>
+              <span className="label">
+                Как в Windows
+                {settings.theme === 'system' && <Icon name="check" size={14} />}
+              </span>
+            </button>
+            {THEME_IDS.map((id) => {
+              const t = THEMES[id]
+              return (
+                <button key={id} className={`card${settings.theme === id ? ' on' : ''}`} onClick={() => updateSettings((s) => ({ ...s, theme: id }))}>
+                  <div className="preview">
+                    <ThemeArt theme={t} accent={settings.accent ?? t.vars.accent} />
+                  </div>
+                  <span className="label">
+                    {t.label}
+                    {settings.theme === id && <Icon name="check" size={14} />}
+                  </span>
+                </button>
+              )
+            })}
           </div>
+          {settings.theme === 'system' && (
+            <div className="theme-pair">
+              <span className="fld-label">Когда в Windows светлое оформление</span>
+              <ThemeSelect value={settings.systemThemes.light} onChange={(light) => updateSettings((s) => ({ ...s, systemThemes: { ...s.systemThemes, light } }))} />
+              <span className="fld-label">Когда тёмное</span>
+              <ThemeSelect value={settings.systemThemes.dark} onChange={(dark) => updateSettings((s) => ({ ...s, systemThemes: { ...s.systemThemes, dark } }))} />
+            </div>
+          )}
+        </section>
+
+        <section>
+          <h4>Цвета</h4>
+          <div className="setting-line">
+            <span className="fld-label">Акцент — кнопки, выделение, курсор</span>
+            <div className="swatches" role="radiogroup" aria-label="Цвет акцента">
+              <button
+                className={`swatch theme${settings.accent === null ? ' on' : ''}`}
+                role="radio"
+                aria-checked={settings.accent === null}
+                title="Как у темы"
+                onClick={() => updateSettings((s) => ({ ...s, accent: null }))}
+              >
+                Как у темы
+              </button>
+              {ACCENTS.map((a) => (
+                <button
+                  key={a.color}
+                  className={`swatch${settings.accent === a.color ? ' on' : ''}`}
+                  role="radio"
+                  aria-checked={settings.accent === a.color}
+                  aria-label={a.label}
+                  title={a.label}
+                  style={{ background: a.color }}
+                  onClick={() => updateSettings((s) => ({ ...s, accent: a.color }))}
+                />
+              ))}
+              <label
+                className={`swatch custom${settings.accent && !ACCENTS.some((a) => a.color === settings.accent) ? ' on' : ''}`}
+                title="Свой цвет…"
+                style={settings.accent && !ACCENTS.some((a) => a.color === settings.accent) ? { background: settings.accent } : undefined}
+              >
+                <input
+                  type="color"
+                  aria-label="Свой цвет акцента"
+                  value={settings.accent ?? '#3fb6a8'}
+                  onChange={(e) => updateSettings((s) => ({ ...s, accent: e.target.value.toLowerCase() }))}
+                />
+              </label>
+            </div>
+          </div>
+          <div className="setting-line">
+            <span className="fld-label">Цвета терминала</span>
+            <select value={term.scheme} onChange={(e) => setTerm({ scheme: e.target.value as ThemeId | 'theme' })}>
+              <option value="theme">Как у темы окна</option>
+              {THEME_IDS.map((id) => (
+                <option key={id} value={id}>
+                  {THEMES[id].label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <label className={`switch${info?.glassSupported ? '' : ' off'}`}>
+            <span className="sw-text">
+              Полупрозрачное окно
+              <small>
+                {info?.glassSupported
+                  ? 'Сквозь заголовок и боковые панели мягко просвечивает рабочий стол. Терминал остаётся непрозрачным'
+                  : 'Нужна Windows 11 версии 22H2 или новее'}
+              </small>
+            </span>
+            <input
+              type="checkbox"
+              disabled={!info?.glassSupported}
+              checked={settings.glass && !!info?.glassSupported}
+              onChange={(e) => updateSettings((s) => ({ ...s, glass: e.target.checked }))}
+            />
+          </label>
         </section>
 
         <section>
@@ -206,10 +341,61 @@ export function SettingsDialog() {
           </label>
           <label className="switch">
             <span className="sw-text">
+              Подсвечивать ошибки и предупреждения
+              <small>Слова error, failed, denied, warning, «ошибка» и похожие в выводе выделяются цветом. Поиск по выводу — Ctrl+Shift+F</small>
+            </span>
+            <input type="checkbox" checked={term.highlight} onChange={(e) => setTerm({ highlight: e.target.checked })} />
+          </label>
+          <label className="switch">
+            <span className="sw-text">
               Правый клик вставляет
-              <small>Как в PuTTY и MobaXterm. Если выключено — правый клик открывает меню</small>
+              <small>Правый щелчок в терминале вставляет текст из буфера обмена. Если выключено — правый клик открывает меню</small>
             </span>
             <input type="checkbox" checked={term.rightClickPaste} onChange={(e) => setTerm({ rightClickPaste: e.target.checked })} />
+          </label>
+        </section>
+
+        <section>
+          <h4>Боевые серверы</h4>
+          <label className="switch">
+            <span className="sw-text">
+              Спрашивать перед опасными действиями
+              <small>
+                На серверах с меткой «Боевой» Termion покажет, что уйдёт на сервер, перед вставкой нескольких строк, запуском макроса и включением ввода
+                во все терминалы. Метка ставится в настройках сессии или папки
+              </small>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.safety.confirmProd}
+              onChange={(e) => updateSettings((s) => ({ ...s, safety: { ...s.safety, confirmProd: e.target.checked } }))}
+            />
+          </label>
+        </section>
+
+        <section>
+          <h4>Уведомления</h4>
+          <label className="switch">
+            <span className="sw-text">
+              Долгая команда завершилась
+              <small>Если команда шла дольше 10 секунд, а вкладка не на экране или окно свёрнуто. Щелчок по уведомлению открывает вкладку</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.notify.commands}
+              onChange={(e) => updateSettings((s) => ({ ...s, notify: { ...s.notify, commands: e.target.checked } }))}
+            />
+          </label>
+          <label className="switch">
+            <span className="sw-text">
+              Сервер с обзора перестал отвечать или диск заполнен
+              <small>Для серверов на обзоре: пропала связь или корневой диск занят на 90 % и больше</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.notify.servers}
+              onChange={(e) => updateSettings((s) => ({ ...s, notify: { ...s.notify, servers: e.target.checked } }))}
+            />
           </label>
         </section>
 
@@ -226,6 +412,31 @@ export function SettingsDialog() {
               onChange={(e) => updateSettings((s) => ({ ...s, macros: { ...s.macros, showBar: e.target.checked } }))}
             />
           </label>
+        </section>
+
+        <section>
+          <h4>Обзор серверов</h4>
+          <label className="switch">
+            <span className="sw-text">
+              Вкладка «Обзор»
+              <small>
+                Процессор, память и диски выбранных серверов с графиками. Серверы добавляете вы сами — к остальным Termion не подключается. О
+                добавленных сведения собираются через открытую вкладку или фоновым подключением с сохранёнными ключами и паролями, без вопросов: пока
+                обзор на экране — раз в 5 секунд, иначе раз в минуту
+              </small>
+            </span>
+            <input type="checkbox" checked={dash.enabled} onChange={(e) => setDash({ enabled: e.target.checked })} />
+          </label>
+          <div className="setting-line">
+            <span className="fld-label">
+              {dash.servers.length
+                ? `На обзоре ${dash.servers.length} ${plural(dash.servers.length, 'сервер', 'сервера', 'серверов')}`
+                : 'На обзоре пока нет серверов — добавьте их на самом обзоре или из меню сессии'}
+            </span>
+            <button className="btn sm" disabled={!dash.servers.length} onClick={() => setDash({ servers: [] })}>
+              Убрать все
+            </button>
+          </div>
         </section>
 
         <section>

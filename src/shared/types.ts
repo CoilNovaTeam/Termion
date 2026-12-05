@@ -1,6 +1,8 @@
 // Общие типы данных Termion: используются главным процессом, preload и интерфейсом.
 
-export type ThemeId = 'graphite' | 'classic' | 'light'
+export type ThemeId = 'graphite' | 'midnight' | 'moss' | 'dusk' | 'amber' | 'contrast' | 'classic' | 'light' | 'sand' | 'frost'
+/** Тема окна: одна из тем или «Как в Windows» — светлая днём, тёмная ночью (вслед за системой). */
+export type ThemeChoice = ThemeId | 'system'
 export type LayoutId = 'stacked' | 'classic' | 'ide'
 export type AuthMethod = 'password' | 'key' | 'agent'
 export type CursorStyle = 'block' | 'bar' | 'underline'
@@ -19,6 +21,10 @@ export interface SessionNode {
   keyPath: string
   /** Макрос, который выполняется сразу после входа (id), или пусто. */
   onConnect?: string
+  /** Метка сервера. Не задана — как у папки; 'none' — без метки, даже если у папки она есть. */
+  mark?: ServerMark | 'none'
+  /** Туннели (проброс портов), которые можно включить одной кнопкой. */
+  tunnels?: Tunnel[]
 }
 
 export interface FolderNode {
@@ -27,6 +33,49 @@ export interface FolderNode {
   name: string
   expanded: boolean
   children: TreeNode[]
+  /** Метка для всех серверов папки (и вложенных папок), если у них нет своей. */
+  mark?: ServerMark
+}
+
+/** Метка сервера: боевой, тестовый, для разработки. */
+export type ServerMark = 'prod' | 'test' | 'dev'
+
+/**
+ * Туннель:
+ * local — порт на компьютере ведёт к адресу, видному с сервера (ssh -L);
+ * remote — порт на сервере ведёт к адресу, видному с компьютера (ssh -R);
+ * socks — прокси SOCKS5 на компьютере, все соединения идут через сервер (ssh -D).
+ */
+export type TunnelKind = 'local' | 'remote' | 'socks'
+
+export interface Tunnel {
+  id: string
+  kind: TunnelKind
+  /** Подпись: «База», «Админка». Может быть пустой. */
+  name: string
+  /** Какой порт слушать: на компьютере (local, socks) или на сервере (remote). Только на 127.0.0.1 / localhost. */
+  listenPort: number
+  /** Куда вести соединения (для socks не нужно). */
+  host: string
+  port: number
+  /** Включать сразу после входа. */
+  auto: boolean
+}
+
+export type TunnelState = 'off' | 'starting' | 'on' | 'error'
+
+export interface TunnelStatus {
+  id: string
+  state: TunnelState
+  /** Почему не запустился или упал. */
+  error?: string
+  /** Сколько соединений идёт через туннель сейчас. */
+  open: number
+}
+
+export interface SshTunnelEvent {
+  connId: string
+  status: TunnelStatus
 }
 
 export type TreeNode = SessionNode | FolderNode
@@ -42,6 +91,10 @@ export interface TerminalSettings {
   rightClickPaste: boolean
   /** Терминал компьютера по умолчанию (id оболочки); пусто — первый найденный. */
   defaultShell: string
+  /** Цвета терминала: как у темы окна или палитра любой другой темы. */
+  scheme: ThemeId | 'theme'
+  /** Подсвечивать в выводе error, failed, warning и похожие слова. */
+  highlight: boolean
 }
 
 // ---------- терминалы компьютера ----------
@@ -82,13 +135,45 @@ export interface MacroSettings {
   showBar: boolean
 }
 
+export interface SafetySettings {
+  /** На боевых серверах спрашивать перед вставкой нескольких строк, макросом и вводом во все терминалы. */
+  confirmProd: boolean
+}
+
+export interface NotifySettings {
+  /** Долгая команда завершилась во вкладке, которая не на экране. */
+  commands: boolean
+  /** Сервер с обзора перестал отвечать или его диск заполнился на 90 %. */
+  servers: boolean
+}
+
 export interface MonitorSettings {
   /** Нагрузка сервера (ЦП, память, диск) в строке состояния. */
   statusBar: boolean
 }
 
+export type DashboardRange = '1h' | '6h' | '24h'
+
+export interface DashboardSettings {
+  /** Вкладка «Обзор» на стартовом экране; выключена — простое приветствие и никаких фоновых подключений. */
+  enabled: boolean
+  /**
+   * Серверы на обзоре (id сессий) в порядке показа. Их добавляет только сам пользователь:
+   * к остальным Termion в фоне не подключается. По умолчанию — пусто.
+   */
+  servers: string[]
+  /** За какое время показывать графики. */
+  range: DashboardRange
+}
+
 export interface Settings {
-  theme: ThemeId
+  theme: ThemeChoice
+  /** Какие темы брать в режиме «Как в Windows». */
+  systemThemes: { light: ThemeId; dark: ThemeId }
+  /** Свой цвет акцента (#rrggbb); null — как у темы. */
+  accent: string | null
+  /** Полупрозрачное окно (Windows 11). */
+  glass: boolean
   layout: LayoutId
   sidebarWidth: number
   terminal: TerminalSettings
@@ -96,12 +181,18 @@ export interface Settings {
   editor: EditorSettings
   monitor: MonitorSettings
   macros: MacroSettings
+  dashboard: DashboardSettings
+  safety: SafetySettings
+  notify: NotifySettings
 }
 
 // ---------- макросы ----------
 
-/** Где виден макрос (и где работает его горячая клавиша). */
-export type MacroScope = { type: 'all' } | { type: 'local' } | { type: 'folder'; id: string } | { type: 'session'; id: string }
+/**
+ * Где виден макрос (и где работает его горячая клавиша): везде или в выбранных местах —
+ * в терминале компьютера, в папках (со всеми вложенными) и в отдельных сессиях.
+ */
+export type MacroScope = { type: 'all' } | { type: 'some'; local: boolean; folders: string[]; sessions: string[] }
 
 export interface Macro {
   id: string
@@ -200,6 +291,8 @@ export interface AppInfo {
   dataDir: string
   electron: string
   platform: string
+  /** Можно ли сделать окно полупрозрачным (Windows 11 22H2 и новее). */
+  glassSupported: boolean
   /** Сообщения, накопленные при запуске (например, восстановление повреждённого файла). */
   startupNotices: string[]
 }
@@ -369,4 +462,82 @@ export interface ServerStats {
   top: ProcessInfo[] | null
   /** null — Docker не установлен или нет прав. */
   docker: ContainerInfo[] | null
+}
+
+// ---------- обзор серверов ----------
+
+/** Точка графика на обзоре: средние значения за одну минуту. */
+export interface MonitorPoint {
+  /** Начало минуты, мс. */
+  t: number
+  /** Сколько замеров усреднено. */
+  n: number
+  /** Загрузка процессора, %. */
+  cpu: number | null
+  /** Занятая память, %. */
+  mem: number | null
+  /** Занято на корневом диске, %. */
+  disk: number | null
+  /** Сеть по всем интерфейсам, байт в секунду. */
+  rx: number | null
+  tx: number | null
+  /** Средняя нагрузка за минуту (load average). */
+  load: number | null
+}
+
+/**
+ * online — данные идут; connecting — подключаемся; offline — сервер недоступен, будет повтор;
+ * login — нужен вход вручную (ключ сервера не подтверждён, пароль не сохранён…), сами не повторяем;
+ * unsupported — сервер не даёт выполнять команды (только SFTP или не Linux).
+ */
+export type MonitorStatus = 'connecting' | 'online' | 'offline' | 'login' | 'unsupported'
+
+/** Что нужно для входа, если фоновое подключение само войти не смогло. */
+export type MonitorNeed = 'hostkey-new' | 'hostkey-changed' | 'password' | 'password-wrong' | 'passphrase' | 'keyboard-interactive'
+
+export interface MonitorServer {
+  sessionId: string
+  status: MonitorStatus
+  /** Что случилось или что сделать (для offline, login, unsupported). */
+  message: string | null
+  need: MonitorNeed | null
+  /** Когда следующая попытка подключиться (для offline). */
+  retryAt: number | null
+  /** Через что идут сведения: открытая вкладка с этим сервером или фоновое подключение. */
+  via: 'tab' | 'background' | null
+  /** Последний замер. */
+  stats: ServerStats | null
+}
+
+export interface MonitorUpdate {
+  server: MonitorServer
+  /** Новая или обновлённая точка графика (текущая минута). */
+  point: MonitorPoint | null
+}
+
+export interface MonitorSnapshot {
+  servers: MonitorServer[]
+  history: Record<string, MonitorPoint[]>
+}
+
+/** Когда подключались к сессиям (мс), по id сессии — для «частых» и «недавних» на обзоре. */
+export type UsageMap = Record<string, number[]>
+
+/** Недавно открытый файл на сервере — для быстрого перехода (Ctrl+P). */
+export interface RecentFile {
+  sessionId: string
+  path: string
+  at: number
+}
+
+export interface UsageSnapshot {
+  visits: UsageMap
+  files: RecentFile[]
+}
+
+/** Уведомление Windows. По щелчку окно выходит вперёд и получает id обратно. */
+export interface NotifyRequest {
+  id: string
+  title: string
+  body: string
 }

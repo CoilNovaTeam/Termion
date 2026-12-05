@@ -1,6 +1,6 @@
 // Точка входа главного процесса Termion.
 
-import { app, BrowserWindow, dialog, Menu, protocol, safeStorage, session, shell } from 'electron'
+import { app, BrowserWindow, dialog, Menu, nativeTheme, protocol, safeStorage, session, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +9,8 @@ import { IPC } from '@shared/ipc'
 import type { AppInfo, Settings } from '@shared/types'
 import { registerIpc } from './ipc'
 import { initLog, log } from './log'
+import { MonitorHistory } from './monitor/history'
+import { MonitorHub } from './monitor/hub'
 import { DRAG_SCHEME, DragOutService } from './ssh/dragOut'
 import { ConnectionManager } from './ssh/manager'
 import { checkOpenSshKnownHosts } from './ssh/opensshKnownHosts'
@@ -18,7 +20,8 @@ import { SecretsStore, type Cipher } from './store/secrets'
 import { MacrosStore } from './store/macros'
 import { SessionsStore } from './store/sessions'
 import { SettingsStore } from './store/settings'
-import { WindowStateKeeper, applyWindowTheme, createMainWindow } from './window'
+import { UsageStore } from './store/usage'
+import { WindowStateKeeper, applyWindowTheme, createMainWindow, glassSupported } from './window'
 
 const isDev = !app.isPackaged
 const OPENSSH_AGENT_PIPE = '\\\\.\\pipe\\openssh-ssh-agent'
@@ -128,6 +131,8 @@ async function bootstrap(): Promise<void> {
   const settings = new SettingsStore(dataDir)
   const knownHosts = new KnownHostsStore(dataDir)
   const secrets = new SecretsStore(dataDir, cipher, (m) => log.warn(m))
+  const usage = new UsageStore(dataDir)
+  const history = new MonitorHistory(dataDir)
   const windowState = new WindowStateKeeper(dataDir)
   await Promise.all([
     loadStore('сессий', () => sessions.load(), notices),
@@ -135,18 +140,41 @@ async function bootstrap(): Promise<void> {
     loadStore('настроек', () => settings.load(), notices),
     loadStore('ключей серверов', () => knownHosts.load(), notices),
     loadStore('паролей', () => secrets.load(), notices),
+    // История подключений и графиков — служебные файлы: если повреждены, молча начинаем заново.
+    usage.load().catch((err) => log.warn('usage.json', err)),
+    history.load().catch((err) => log.warn('monitor-history.json', err)),
     windowState.load().catch((err) => log.warn('window-state', err))
   ])
   for (const n of notices) log.warn(n)
 
-  const manager = new ConnectionManager({
-    findSession: (id) => sessions.find(id),
+  const sshDeps = {
     secrets,
     knownHosts,
-    checkOpenSsh: (host, port, keyType, key) => checkOpenSshKnownHosts(homeDir, host, port, keyType, key),
+    checkOpenSsh: (host: string, port: number, keyType: string, key: string) => checkOpenSshKnownHosts(homeDir, host, port, keyType, key),
     homeDir,
     findAgent
+  }
+  const exists = (id: string) => !!sessions.find(id)
+  history.retain(exists)
+  let monitor: MonitorHub | null = null
+  const manager = new ConnectionManager({
+    findSession: (id) => sessions.find(id),
+    ...sshDeps,
+    onConnected: (sessionId) => {
+      usage.touch(sessionId, exists).catch((err) => log.warn('usage.json', err))
+      monitor?.tabConnected(sessionId)
+    }
   })
+  monitor = new MonitorHub({
+    findSession: (id) => sessions.find(id),
+    ssh: sshDeps,
+    tabSource: (id) => manager.tabSource(id),
+    history,
+    emit: (update) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.evMonitor, update)
+    }
+  })
+  const hub = monitor
 
   const dragOut = new DragOutService({
     resolve: (owner, connId) => ({ fs: manager.remoteFs(owner, connId), transfers: manager.transfers(owner, connId) })
@@ -154,7 +182,16 @@ async function bootstrap(): Promise<void> {
   protocol.handle(DRAG_SCHEME, (request) => dragOut.handle(request))
 
   const flushAll = () =>
-    Promise.allSettled([sessions.flush(), macros.flush(), settings.flush(), knownHosts.flush(), secrets.flush(), windowState.flush(mainWindow)])
+    Promise.allSettled([
+      sessions.flush(),
+      macros.flush(),
+      settings.flush(),
+      knownHosts.flush(),
+      secrets.flush(),
+      usage.flush(),
+      history.flush(),
+      windowState.flush(mainWindow)
+    ])
 
   registerIpc({
     isTrusted: (sender) => !!mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents,
@@ -170,24 +207,33 @@ async function bootstrap(): Promise<void> {
       dataDir,
       electron: process.versions.electron,
       platform: process.platform,
+      glassSupported: glassSupported(),
       startupNotices: notices
     }),
     onSettingsSaved: (s: Settings) => {
-      if (mainWindow) applyWindowTheme(mainWindow, s.theme)
+      if (mainWindow) applyWindowTheme(mainWindow, s)
     },
     onCloseAck: () => closeAck?.(),
     onCloseReady: (_sender, proceed) => closeDecision?.(proceed),
-    dragOut
+    dragOut,
+    monitor: hub,
+    history,
+    usage
   })
 
   const win = createMainWindow({
-    theme: settings.get().theme,
+    look: settings.get(),
     state: windowState,
     preload: join(__dirname, '../preload/index.js'),
     icon,
     devTools: isDev || process.env.TERMION_DEVTOOLS === '1'
   })
   mainWindow = win
+
+  // Тема «Как в Windows»: система переключила светлое/тёмное — перекрашиваем рамку окна.
+  nativeTheme.on('updated', () => {
+    if (mainWindow && settings.get().theme === 'system') applyWindowTheme(mainWindow, settings.get())
+  })
 
   // Windows завершает сеанс (выключение, перезагрузка) — не мешаем, данные и так пишутся сразу.
   let sessionEnding = false
@@ -197,7 +243,9 @@ async function bootstrap(): Promise<void> {
 
   win.on('close', (event) => {
     if (sessionEnding) {
+      hub.dispose()
       manager.disposeAll()
+      void history.flush()
       return
     }
     // win.destroy() событие close не вызывает, поэтому закрытие всегда идёт через этот обработчик.
@@ -210,6 +258,7 @@ async function bootstrap(): Promise<void> {
         closing = false
         return
       }
+      hub.dispose()
       manager.disposeAll()
       await flushAll()
       win.destroy()

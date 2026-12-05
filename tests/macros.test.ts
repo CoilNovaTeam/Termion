@@ -70,26 +70,47 @@ describe('где виден макрос', () => {
   const ssh = (sessionId: string) => ({ local: false, sessionId })
   const local = { local: true, sessionId: '' }
 
+  const some = (part: Partial<{ local: boolean; folders: string[]; sessions: string[] }>): Macro['scope'] => ({
+    type: 'some',
+    local: false,
+    folders: [],
+    sessions: [],
+    ...part
+  })
+
   it('везде, в папке (включая вложенные), в одной сессии, в терминалах компьютера', () => {
     expect(macroApplies(macro({ type: 'all' }), local, tree)).toBe(true)
-    const prod = macro({ type: 'folder', id: 'f-prod' })
+    const prod = macro(some({ folders: ['f-prod'] }))
     expect(macroApplies(prod, ssh('s-web1'), tree)).toBe(true) // вложенная папка
     expect(macroApplies(prod, ssh('s-db'), tree)).toBe(true)
     expect(macroApplies(prod, ssh('s-test'), tree)).toBe(false)
     expect(macroApplies(prod, local, tree)).toBe(false)
-    const one = macro({ type: 'session', id: 's-db' })
+    const one = macro(some({ sessions: ['s-db'] }))
     expect(macroApplies(one, ssh('s-db'), tree)).toBe(true)
     expect(macroApplies(one, ssh('s-web1'), tree)).toBe(false)
-    const pc = macro({ type: 'local' })
+    const pc = macro(some({ local: true }))
     expect(macroApplies(pc, local, tree)).toBe(true)
     expect(macroApplies(pc, ssh('s-db'), tree)).toBe(false)
   })
 
-  it('папку удалили — макрос виден везде (с пометкой), а не теряется', () => {
-    const orphan = macro({ type: 'folder', id: 'f-gone' })
+  it('сразу в нескольких местах: папка, сессия из другой папки и компьютер', () => {
+    const mixed = macro(some({ local: true, folders: ['f-web'], sessions: ['s-test'] }))
+    expect(macroApplies(mixed, ssh('s-web1'), tree)).toBe(true)
+    expect(macroApplies(mixed, ssh('s-test'), tree)).toBe(true)
+    expect(macroApplies(mixed, local, tree)).toBe(true)
+    expect(macroApplies(mixed, ssh('s-db'), tree)).toBe(false)
+  })
+
+  it('всё выбранное удалили — макрос виден везде (с пометкой), а не теряется', () => {
+    const orphan = macro(some({ folders: ['f-gone'] }))
     expect(scopeMissing(orphan, tree)).toBe(true)
     expect(macroApplies(orphan, ssh('s-test'), tree)).toBe(true)
-    expect(scopeMissing(macro({ type: 'folder', id: 's-db' }), tree)).toBe(true) // это сессия, а не папка
+    expect(scopeMissing(macro(some({ folders: ['s-db'] })), tree)).toBe(true) // это сессия, а не папка
+    // Удалена только часть — работает там, что осталось.
+    const partly = macro(some({ folders: ['f-gone'], sessions: ['s-db'] }))
+    expect(scopeMissing(partly, tree)).toBe(false)
+    expect(macroApplies(partly, ssh('s-test'), tree)).toBe(false)
+    expect(macroApplies(partly, ssh('s-db'), tree)).toBe(true)
   })
 })
 
@@ -110,9 +131,22 @@ describe('проверка данных', () => {
       commands: 'docker logs -f app',
       enter: true,
       delay: 0,
-      scope: { type: 'folder', id: 'f-prod1' },
+      scope: { type: 'some', local: false, folders: ['f-prod1'], sessions: [] },
       hotkey: ''
     })
+    // Старые записи переводятся в новый вид, пустой выбор — «везде».
+    expect(checkMacro({ id: 'abcd1234', name: 'x', commands: 'ls', scope: { type: 'session', id: 's-db' } })).toMatchObject({
+      scope: { type: 'some', local: false, folders: [], sessions: ['s-db'] }
+    })
+    expect(checkMacro({ id: 'abcd1234', name: 'x', commands: 'ls', scope: { type: 'local' } })).toMatchObject({
+      scope: { type: 'some', local: true, folders: [], sessions: [] }
+    })
+    expect(checkMacro({ id: 'abcd1234', name: 'x', commands: 'ls', scope: { type: 'some', folders: [], sessions: ['bad id!'] } })).toMatchObject({
+      scope: { type: 'all' }
+    })
+    expect(
+      checkMacro({ id: 'abcd1234', name: 'x', commands: 'ls', scope: { type: 'some', local: true, folders: ['f-a', 'f-a'], sessions: ['s-b'] } })
+    ).toMatchObject({ scope: { type: 'some', local: true, folders: ['f-a'], sessions: ['s-b'] } })
     const m = checkMacro({ id: 'abcd1234', name: 'x', commands: 'ls', hotkey: 'Ctrl+C', delay: 123, enter: false, scope: { type: 'weird' } })
     expect(m).toMatchObject({ hotkey: '', delay: 0, enter: false, scope: { type: 'all' } })
     expect(checkMacro({ id: 'abcd1234', name: 'x', commands: '   ' })).toBe('нет команд')

@@ -2,23 +2,154 @@
 
 import { useMemo, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { hotkeyOf, hotkeyProblem } from '@shared/hotkeys'
-import { folders, walk } from '@shared/tree'
-import type { MacroScope, SessionNode } from '@shared/types'
+import { locate, walk } from '@shared/tree'
+import type { MacroScope, TreeNode } from '@shared/types'
 import { MACRO_DELAYS, normalizeName } from '@shared/validate'
 import { errorText } from '../../api'
+import { plural } from '../../format'
 import { closeDialog, toast } from '../../store/actions'
 import { useApp } from '../../store/app'
 import { askDeleteMacro, saveMacro } from '../../store/macros'
 import { Icon } from '../Icon'
 import { Modal } from './Modal'
 
-const scopeValue = (s: MacroScope) => (s.type === 'all' || s.type === 'local' ? s.type : `${s.type}:${s.id}`)
+/** Выбор мест: компьютер, папки, сессии. Пустой выбор при сохранении означает «везде». */
+interface Picked {
+  local: boolean
+  folders: string[]
+  sessions: string[]
+}
 
-function parseScope(v: string): MacroScope {
-  if (v === 'local') return { type: 'local' }
-  const [type, id] = v.split(':')
-  if ((type === 'folder' || type === 'session') && id) return { type, id }
-  return { type: 'all' }
+const fromScope = (s: MacroScope): Picked => (s.type === 'all' ? { local: false, folders: [], sessions: [] } : { local: s.local, folders: [...s.folders], sessions: [...s.sessions] })
+
+/** Папка выше по дереву, которая уже выбрана (тогда узел входит в выбор через неё). */
+function coveredBy(tree: readonly TreeNode[], id: string, folders: readonly string[]): string | null {
+  const found = locate(tree, id)
+  const hit = found?.ancestors.find((a) => folders.includes(a.id))
+  return hit ? hit.name : null
+}
+
+/** Убрать то, что и так входит в выбранные папки, и то, чего уже нет в дереве. */
+function prune(tree: readonly TreeNode[], p: Picked): Picked {
+  const exists = (id: string, type: TreeNode['type']) => locate(tree, id)?.node.type === type
+  const folders = p.folders.filter((id) => exists(id, 'folder'))
+  return {
+    local: p.local,
+    folders: folders.filter((id) => !coveredBy(tree, id, folders)),
+    sessions: p.sessions.filter((id) => exists(id, 'session') && !coveredBy(tree, id, folders))
+  }
+}
+
+function ScopePicker({ value, onChange }: { value: Picked; onChange: (p: Picked) => void }) {
+  const tree = useApp((s) => s.tree)
+  const hasShells = useApp((s) => s.shells.length > 0)
+  const [query, setQuery] = useState('')
+
+  const rows = useMemo(() => {
+    const out: { node: TreeNode; depth: number }[] = []
+    walk(tree, (node, depth) => out.push({ node, depth }))
+    return out
+  }, [tree])
+
+  // Поиск: подходящие узлы и папки над ними, чтобы было видно, где они лежат.
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return rows
+    const keep = new Set<string>()
+    for (const { node } of rows) {
+      const hay = node.type === 'session' ? `${node.name} ${node.host} ${node.username}` : node.name
+      if (!hay.toLowerCase().includes(q)) continue
+      keep.add(node.id)
+      for (const a of locate(tree, node.id)?.ancestors ?? []) keep.add(a.id)
+    }
+    return rows.filter((r) => keep.has(r.node.id))
+  }, [rows, query, tree])
+
+  const toggle = (node: TreeNode, on: boolean) => {
+    const key = node.type === 'folder' ? 'folders' : 'sessions'
+    const list = value[key].filter((id) => id !== node.id)
+    onChange({ ...value, [key]: on ? [...list, node.id] : list })
+  }
+
+  // Сколько сессий получится: выбранные сами по себе и всё внутри выбранных папок.
+  const covered = rows.filter(({ node }) => node.type === 'session' && (value.sessions.includes(node.id) || coveredBy(tree, node.id, value.folders))).length
+  const chips = prune(tree, value)
+  const nothing = !chips.local && !chips.folders.length && !chips.sessions.length
+
+  return (
+    <div className="scope-pick">
+      {rows.length > 6 && (
+        <div className="sp-search">
+          <Icon name="search" />
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Найти папку или сессию" aria-label="Найти папку или сессию" />
+        </div>
+      )}
+      <div className="sp-list" role="group" aria-label="Где показывать макрос">
+        {hasShells && !query && (
+          <label className="sp-row">
+            <input type="checkbox" checked={value.local} onChange={(e) => onChange({ ...value, local: e.target.checked })} />
+            <Icon name="term" className="sp-ic" />
+            <span className="sp-name">Терминалы компьютера</span>
+          </label>
+        )}
+        {shown.map(({ node, depth }) => {
+          const via = coveredBy(tree, node.id, value.folders)
+          const own = node.type === 'folder' ? value.folders.includes(node.id) : value.sessions.includes(node.id)
+          return (
+            <label
+              key={node.id}
+              className={`sp-row${via ? ' via' : ''}`}
+              style={{ paddingLeft: 8 + depth * 18 }}
+              title={via ? `Уже входит: выбрана папка «${via}»` : undefined}
+            >
+              <input type="checkbox" checked={own || !!via} disabled={!!via} onChange={(e) => toggle(node, e.target.checked)} />
+              <Icon name={node.type === 'folder' ? 'folder' : 'server'} className={`sp-ic${node.type === 'folder' ? ' is-folder' : ''}`} />
+              <span className="sp-name">{node.name}</span>
+              {node.type === 'folder' && <span className="sp-sub">вся папка</span>}
+              {node.type === 'session' && <span className="sp-sub mono">{node.host}</span>}
+            </label>
+          )
+        })}
+        {!shown.length && <div className="sp-empty">{query ? 'Ничего не найдено' : 'Сессий пока нет'}</div>}
+      </div>
+      <div className="sp-foot">
+        {nothing ? (
+          <span className="sp-hint">Отметьте папки или сессии — можно несколько, из разных мест</span>
+        ) : (
+          <>
+            <div className="sp-chips">
+              {chips.local && (
+                <span className="sp-chip">
+                  <Icon name="term" />
+                  Компьютер
+                  <button type="button" title="Убрать" onClick={() => onChange({ ...value, local: false })}>
+                    <Icon name="x" size={11} />
+                  </button>
+                </span>
+              )}
+              {[...chips.folders.map((id) => ['folders', id] as const), ...chips.sessions.map((id) => ['sessions', id] as const)].map(([key, id]) => {
+                const node = locate(tree, id)?.node
+                if (!node) return null
+                return (
+                  <span key={id} className="sp-chip">
+                    <Icon name={key === 'folders' ? 'folder' : 'server'} />
+                    {node.name}
+                    <button type="button" title="Убрать" onClick={() => onChange({ ...value, [key]: value[key].filter((x) => x !== id) })}>
+                      <Icon name="x" size={11} />
+                    </button>
+                  </span>
+                )
+              })}
+            </div>
+            <span className="sp-hint">
+              {covered ? `${covered} ${plural(covered, 'сессия', 'сессии', 'сессий')}` : 'Ни одной сессии'}
+              {chips.local ? ' и терминалы компьютера' : ''}
+            </span>
+          </>
+        )}
+      </div>
+    </div>
+  )
 }
 
 const delayLabel = (ms: number) => (ms ? `${String(ms / 1000).replace('.', ',')} с` : 'без пауз')
@@ -58,20 +189,14 @@ export function MacroDialog({ editId, scope: scopeHint }: { editId: string | nul
   const macros = useApp((s) => s.macros)
   const tree = useApp((s) => s.tree)
   const existing = editId ? macros.find((m) => m.id === editId) : undefined
-  const folderList = useMemo(() => folders(tree), [tree])
-  const sessionList = useMemo(() => {
-    const out: SessionNode[] = []
-    walk(tree, (n) => {
-      if (n.type === 'session') out.push(n)
-    })
-    return out
-  }, [tree])
 
   const [name, setName] = useState(existing?.name ?? '')
   const [commands, setCommands] = useState(existing?.commands ?? '')
   const [enter, setEnter] = useState(existing?.enter ?? true)
   const [delay, setDelay] = useState(existing?.delay ?? 0)
-  const [scope, setScope] = useState(scopeValue(existing?.scope ?? scopeHint ?? { type: 'all' }))
+  const initial = existing?.scope ?? scopeHint ?? { type: 'all' }
+  const [everywhere, setEverywhere] = useState(initial.type === 'all')
+  const [picked, setPicked] = useState<Picked>(fromScope(initial))
   const [hotkey, setHotkey] = useState(existing?.hotkey ?? '')
   const [touched, setTouched] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -81,6 +206,12 @@ export function MacroDialog({ editId, scope: scopeHint }: { editId: string | nul
   const taken = hotkey ? macros.find((m) => m.id !== editId && m.hotkey === hotkey) : undefined
   const hotkeyError = hotkey ? (hotkeyProblem(hotkey) ?? (taken ? `Это сочетание уже у макроса «${taken.name}»` : null)) : null
   const lines = commands.replace(/\r\n?/g, '\n').split('\n').filter((l) => l.trim()).length
+
+  const scopeToSave = (): MacroScope => {
+    if (everywhere) return { type: 'all' }
+    const p = prune(tree, picked)
+    return p.local || p.folders.length || p.sessions.length ? { type: 'some', ...p } : { type: 'all' }
+  }
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault()
@@ -94,7 +225,7 @@ export function MacroDialog({ editId, scope: scopeHint }: { editId: string | nul
         commands: commands.replace(/\r\n?/g, '\n'),
         enter,
         delay,
-        scope: parseScope(scope),
+        scope: scopeToSave(),
         hotkey
       })
       closeDialog()
@@ -150,33 +281,30 @@ export function MacroDialog({ editId, scope: scopeHint }: { editId: string | nul
           Нажать Enter после последней строки
           {!enter && <span className="check-hint">— последняя команда только напечатается: проверите и запустите сами</span>}
         </label>
+        <div className="fld">
+          <span className="fld-label">Где показывать</span>
+          <div className="seg scope-seg" role="radiogroup" aria-label="Где показывать">
+            <button type="button" role="radio" aria-checked={everywhere} className={everywhere ? 'on' : ''} onClick={() => setEverywhere(true)}>
+              <Icon name="grid" />
+              Везде
+            </button>
+            <button type="button" role="radio" aria-checked={!everywhere} className={everywhere ? '' : 'on'} onClick={() => setEverywhere(false)}>
+              <Icon name="target" />
+              Только в выбранных местах
+            </button>
+          </div>
+          {everywhere ? (
+            <span className="hint-text">Во всех сессиях и в терминалах компьютера</span>
+          ) : (
+            <ScopePicker value={picked} onChange={setPicked} />
+          )}
+        </div>
         <div className="row2">
-          <label className="fld grow">
-            <span className="fld-label">Где показывать</span>
-            <select value={scope} onChange={(e) => setScope(e.target.value)}>
-              <option value="all">Везде — во всех сессиях и терминалах</option>
-              <option value="local">Только в терминалах компьютера</option>
-              {folderList.length > 0 && (
-                <optgroup label="Сессии в папке">
-                  {folderList.map(({ folder, depth }) => (
-                    <option key={folder.id} value={`folder:${folder.id}`}>
-                      {'  '.repeat(depth)}
-                      {folder.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {sessionList.length > 0 && (
-                <optgroup label="Только одна сессия">
-                  {sessionList.map((s) => (
-                    <option key={s.id} value={`session:${s.id}`}>
-                      {s.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
-          </label>
+          <div className={`fld grow${hotkeyError ? ' invalid' : ''}`}>
+            <span className="fld-label">Горячая клавиша</span>
+            <HotkeyInput value={hotkey} onChange={setHotkey} error={hotkeyError} />
+            {hotkeyError && <span className="err">{hotkeyError}</span>}
+          </div>
           <label className="fld w150">
             <span className="fld-label">Пауза между строками</span>
             <select value={delay} onChange={(e) => setDelay(Number(e.target.value))}>
@@ -187,11 +315,6 @@ export function MacroDialog({ editId, scope: scopeHint }: { editId: string | nul
               ))}
             </select>
           </label>
-        </div>
-        <div className={`fld${hotkeyError ? ' invalid' : ''}`}>
-          <span className="fld-label">Горячая клавиша</span>
-          <HotkeyInput value={hotkey} onChange={setHotkey} error={hotkeyError} />
-          {hotkeyError && <span className="err">{hotkeyError}</span>}
         </div>
         <p className="note">
           <Icon name="bolt" />

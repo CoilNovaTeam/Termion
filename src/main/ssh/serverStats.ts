@@ -8,6 +8,17 @@
 import type { Client } from 'ssh2'
 import type { ContainerInfo, DiskUsage, NetIface, ProcessInfo, ServerInfo, ServerStats, StatsMode } from '@shared/types'
 
+/** Ошибка замера. unsupported — сервер в принципе не даёт выполнять команды (только SFTP, не Linux). */
+export class ProbeError extends Error {
+  constructor(
+    message: string,
+    readonly unsupported: boolean
+  ) {
+    super(message)
+    this.name = 'ProbeError'
+  }
+}
+
 const MARK = '@@TERMION:'
 const MAX_OUTPUT = 4 * 1024 * 1024
 const TIMEOUT = 15_000
@@ -293,7 +304,7 @@ export class ServerProbe {
     const output = await this.run(buildScript(mode, !this.info, warmUp))
     const sec = parseSections(output)
     if (!sec.has('end') && !sec.has('uptime')) {
-      throw new Error('Сервер не выполнил команды (возможно, разрешён только SFTP или это не Linux).')
+      throw new ProbeError('Сервер не выполнил команды (возможно, разрешён только SFTP или это не Linux).', true)
     }
     if (!this.info) this.info = parseInfo(sec)
     const info = this.info
@@ -369,7 +380,7 @@ export class ServerProbe {
     return new Promise<string>((resolve, reject) => {
       this.client.exec('sh -s', (err, stream) => {
         if (err) {
-          reject(new Error(`Сервер не разрешает выполнять команды: ${err.message}`))
+          reject(new ProbeError(`Сервер не разрешает выполнять команды: ${err.message}`, true))
           return
         }
         const chunks: Buffer[] = []

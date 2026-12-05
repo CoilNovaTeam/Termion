@@ -2,8 +2,9 @@
 // и вопросы пользователю, принимает ответы, даёт доступ к файлам (SFTP) и передачам.
 // Все данные из окна проверяются.
 
+import type { Client } from 'ssh2'
 import { IPC } from '@shared/ipc'
-import type { PromptPayload, PromptResponse, ServerStats, SessionNode, StatsMode } from '@shared/types'
+import type { PromptPayload, PromptResponse, ServerStats, SessionNode, StatsMode, TunnelStatus } from '@shared/types'
 import { newId } from '@shared/tree'
 import { LIMITS, isValidId } from '@shared/validate'
 import { LocalTerminal } from '../local/localTerminal'
@@ -12,6 +13,7 @@ import { RemoteFs, RemoteFsError } from './remoteFs'
 import { ServerProbe } from './serverStats'
 import { SshSession, type SshDeps } from './session'
 import { TransferManager } from './transfers'
+import { TunnelSet } from './tunnels'
 
 /** Получатель событий — окно (WebContents). Интерфейс упрощён для тестов. */
 export interface Owner {
@@ -22,6 +24,8 @@ export interface Owner {
 
 export interface ManagerDeps extends Omit<SshDeps, 'prompt' | 'events'> {
   findSession(id: string): SessionNode | null
+  /** Вкладка вошла на сервер (для истории подключений и обзора серверов). */
+  onConnected?(sessionId: string): void
 }
 
 /** То, что умеет и SSH-сессия, и терминал компьютера. */
@@ -36,12 +40,16 @@ interface Terminal {
 
 interface Connection {
   term: Terminal
+  /** Сессия SSH-подключения; null — терминал компьютера. */
+  sessionId: string | null
   /** null — терминал компьютера (файлов сервера и сведений о сервере у него нет). */
   ssh: SshSession | null
   owner: Owner
   fs: RemoteFs | null
   transfers: TransferManager | null
   probe: ServerProbe | null
+  /** Туннели подключения (появляются после входа). */
+  tunnels: TunnelSet | null
 }
 
 interface PendingPrompt {
@@ -73,8 +81,8 @@ export class ConnectionManager {
     const send = (channel: string, payload: unknown) => {
       if (!owner.isDestroyed()) owner.send(channel, payload)
     }
-    const { findSession: _ignored, ...sshDeps } = this.deps
-    const conn: Connection = { term: null as unknown as Terminal, ssh: null, owner, fs: null, transfers: null, probe: null }
+    const { findSession: _ignored, onConnected, ...sshDeps } = this.deps
+    const conn: Connection = { term: null as unknown as Terminal, sessionId, ssh: null, owner, fs: null, transfers: null, probe: null, tunnels: null }
     const ssh = new SshSession(
       connId,
       session,
@@ -86,6 +94,10 @@ export class ConnectionManager {
           state: (state) => {
             if (state === 'connected') this.attachFiles(connId, conn, send)
             send(IPC.evSshState, { connId, state })
+            if (state === 'connected') {
+              onConnected?.(sessionId)
+              this.attachTunnels(connId, conn, send)
+            }
             if (state === 'closed' || state === 'failed') this.release(connId)
           },
           notice: (level, text) => send(IPC.evSshNotice, { connId, level, text }),
@@ -118,7 +130,7 @@ export class ConnectionManager {
       },
       { cols: clampSize(cols, 2, 2000, 80), rows: clampSize(rows, 1, 1000, 24) }
     )
-    this.conns.set(connId, { term, ssh: null, owner, fs: null, transfers: null, probe: null })
+    this.conns.set(connId, { term, sessionId: null, ssh: null, owner, fs: null, transfers: null, probe: null, tunnels: null })
     term.start()
   }
 
@@ -197,6 +209,40 @@ export class ConnectionManager {
     return conn.probe.sample(mode)
   }
 
+  /** Открытая вкладка с этим сервером — через её подключение обзор берёт сведения без второго входа. */
+  tabSource(sessionId: string): { client: Client; probe: ServerProbe } | null {
+    for (const conn of this.conns.values()) {
+      const client = conn.sessionId === sessionId ? conn.ssh?.readyClient : null
+      if (!client) continue
+      conn.probe ??= new ServerProbe(client)
+      return { client, probe: conn.probe }
+    }
+    return null
+  }
+
+  /** Включить туннель сессии. Описание берётся из сохранённой сессии, а не из окна. */
+  async tunnelStart(ownerId: number, connId: unknown, tunnelId: unknown): Promise<void> {
+    const conn = this.get(ownerId, connId)
+    if (!conn) throw new Error('Нет подключения к серверу.')
+    if (!conn.ssh) throw new Error('У терминала компьютера нет туннелей.')
+    if (!isValidId(tunnelId)) throw new Error('Некорректный туннель.')
+    if (!conn.tunnels || !conn.ssh.readyClient) throw new Error('Нет подключения к серверу.')
+    const session = conn.sessionId ? this.deps.findSession(conn.sessionId) : null
+    const tunnel = session?.tunnels?.find((t) => t.id === tunnelId)
+    if (!tunnel) throw new Error('Туннель не найден — возможно, его удалили из настроек сессии.')
+    await conn.tunnels.start(tunnel)
+  }
+
+  tunnelStop(ownerId: number, connId: unknown, tunnelId: unknown): void {
+    const conn = this.get(ownerId, connId)
+    if (conn && isValidId(tunnelId)) conn.tunnels?.stop(tunnelId)
+  }
+
+  /** Состояние туннелей подключения: включённые, включающиеся и упавшие. */
+  tunnels(ownerId: number, connId: unknown): TunnelStatus[] {
+    return this.get(ownerId, connId)?.tunnels?.statuses() ?? []
+  }
+
   cancelTransfer(ownerId: number, jobId: unknown): void {
     if (typeof jobId !== 'string') return
     for (const conn of this.conns.values()) {
@@ -219,6 +265,18 @@ export class ConnectionManager {
     conn.transfers = new TransferManager(connId, conn.fs, (job) => send(IPC.evTransfer, job))
   }
 
+  /** После входа: набор туннелей подключения и запуск тех, что отмечены «включать сразу». */
+  private attachTunnels(connId: string, conn: Connection, send: (channel: string, payload: unknown) => void): void {
+    const client = conn.ssh?.readyClient
+    if (!client || conn.tunnels || !conn.sessionId) return
+    const tunnels = new TunnelSet(client, (status) => send(IPC.evSshTunnel, { connId, status }))
+    conn.tunnels = tunnels
+    for (const tunnel of this.deps.findSession(conn.sessionId)?.tunnels ?? []) {
+      // Ошибка запуска уже ушла в окно событием туннеля.
+      if (tunnel.auto) tunnels.start(tunnel).catch(() => undefined)
+    }
+  }
+
   private ask(owner: Owner, connId: string, payload: PromptPayload): Promise<PromptResponse> {
     if (owner.isDestroyed() || !this.conns.has(connId)) return Promise.reject(new Error('cancelled'))
     const promptId = newId()
@@ -237,6 +295,7 @@ export class ConnectionManager {
   private release(connId: string): void {
     const conn = this.conns.get(connId)
     if (conn) {
+      conn.tunnels?.dispose()
       conn.transfers?.cancelAll()
       conn.fs?.dispose()
     }

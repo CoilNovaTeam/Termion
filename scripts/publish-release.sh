@@ -16,7 +16,13 @@ done
 
 notes=$(mktemp)
 trap 'rm -f "$notes"' EXIT
-sed "s/@VERSION@/$version/g" > "$notes" <<'EOF'
+# «Что нового» — из .github/release-notes/<версия>.md, если такой файл есть.
+whatsnew=".github/release-notes/$version.md"
+if [ -f "$whatsnew" ]; then
+  cat "$whatsnew" > "$notes"
+  echo >> "$notes"
+fi
+sed "s/@VERSION@/$version/g" >> "$notes" <<'EOF'
 ## Скачать
 
 - **Termion-Setup-@VERSION@.exe** — установщик, рекомендуется. Ставится в один щелчок без прав администратора, создаёт ярлык на рабочем столе и в меню «Пуск». Новая версия ставится поверх старой; сессии, пароли и настройки сохраняются.

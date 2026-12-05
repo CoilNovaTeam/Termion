@@ -107,3 +107,12 @@ export function dockerStatus(status: string): { text: string; tone: 'ok' | 'warn
   if (/^Created$/i.test(status)) return { text: 'создан', tone: 'off' }
   return { text: status, tone: 'off' }
 }
+
+/** Длительность: «45 с», «2 мин 13 с», «1 ч 05 мин». */
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s} с`
+  const m = Math.floor(s / 60)
+  if (m < 60) return s % 60 ? `${m} мин ${s % 60} с` : `${m} мин`
+  return `${Math.floor(m / 60)} ч ${String(m % 60).padStart(2, '0')} мин`
+}

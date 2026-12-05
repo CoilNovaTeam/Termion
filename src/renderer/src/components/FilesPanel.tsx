@@ -666,7 +666,7 @@ function Tree({ tabId, v, live }: { tabId: string; v: FilesView; live: boolean }
               }}
               onDoubleClick={(e) => {
                 if (e.ctrlKey || e.shiftKey || e.metaKey) return
-                // Двойной щелчок по папке — войти в неё (как в MobaXterm), по файлу — открыть.
+                // Двойной щелчок по папке — войти в неё, по файлу — открыть.
                 if (dir) void files.setRoot(tabId, entry.path)
                 else activate(entry)
               }}

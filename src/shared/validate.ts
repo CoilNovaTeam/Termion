@@ -2,18 +2,24 @@
 // и при приёме данных из окна. Строгий режим бросает ошибку, мягкий — пропускает
 // повреждённые записи и сообщает о них.
 
+import { isHexColor, THEME_IDS } from './themes'
 import type {
   AuthMethod,
   CursorStyle,
+  DashboardRange,
   FolderNode,
   LayoutId,
   Macro,
   MacroScope,
+  ServerMark,
   SessionNode,
   Settings,
   TerminalFont,
+  ThemeChoice,
   ThemeId,
-  TreeNode
+  TreeNode,
+  Tunnel,
+  TunnelKind
 } from './types'
 import { hotkeyProblem } from './hotkeys'
 
@@ -26,13 +32,25 @@ export const LIMITS = {
   keyPathLength: 1024,
   passwordLength: 4096,
   maxMacros: 500,
-  macroLength: 64 * 1024
+  macroLength: 64 * 1024,
+  /** Сколько серверов можно добавить на обзор (у каждого своё фоновое подключение). */
+  dashboardServers: 30,
+  /** Туннелей у одной сессии. */
+  tunnels: 20,
+  /** Мест в области макроса (папок и сессий). */
+  scopeItems: 200
 } as const
+
+export const SERVER_MARKS: readonly ServerMark[] = ['prod', 'test', 'dev']
+const TUNNEL_KINDS: readonly TunnelKind[] = ['local', 'remote', 'socks']
 
 export const MACRO_DELAYS = [0, 300, 500, 1000, 2000, 5000] as const
 
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'graphite',
+  systemThemes: { light: 'light', dark: 'graphite' },
+  accent: null,
+  glass: false,
   layout: 'stacked',
   sidebarWidth: 272,
   terminal: {
@@ -44,7 +62,9 @@ export const DEFAULT_SETTINGS: Settings = {
     scrollback: 10_000,
     copyOnSelect: true,
     rightClickPaste: false,
-    defaultShell: ''
+    defaultShell: '',
+    scheme: 'theme',
+    highlight: true
   },
   files: {
     showHidden: true,
@@ -59,6 +79,18 @@ export const DEFAULT_SETTINGS: Settings = {
   },
   macros: {
     showBar: true
+  },
+  dashboard: {
+    enabled: true,
+    servers: [],
+    range: '1h'
+  },
+  safety: {
+    confirmProd: true
+  },
+  notify: {
+    commands: true,
+    servers: true
   }
 }
 
@@ -136,7 +168,39 @@ export function checkSession(raw: unknown): SessionNode | string {
   if (keyPath === null) return 'некорректный путь к ключу'
   const session: SessionNode = { type: 'session', id: raw.id, name, host, port, username, auth, keyPath }
   if (isValidId(raw.onConnect)) session.onConnect = raw.onConnect
+  if (raw.mark === 'none' || SERVER_MARKS.includes(raw.mark as ServerMark)) session.mark = raw.mark as ServerMark | 'none'
+  if (raw.tunnels !== undefined) {
+    if (!Array.isArray(raw.tunnels) || raw.tunnels.length > LIMITS.tunnels) return 'некорректный список туннелей'
+    const tunnels: Tunnel[] = []
+    const ids = new Set<string>()
+    for (const item of raw.tunnels) {
+      const tunnel = checkTunnel(item)
+      if (typeof tunnel === 'string') return `туннель: ${tunnel}`
+      if (ids.has(tunnel.id)) return 'туннель: повтор идентификатора'
+      ids.add(tunnel.id)
+      tunnels.push(tunnel)
+    }
+    if (tunnels.length) session.tunnels = tunnels
+  }
   return session
+}
+
+/** Туннель сессии: порт, который слушать, и куда вести. */
+export function checkTunnel(raw: unknown): Tunnel | string {
+  if (!isObject(raw)) return 'запись повреждена'
+  if (!isValidId(raw.id)) return 'некорректный идентификатор'
+  const kind = TUNNEL_KINDS.includes(raw.kind as TunnelKind) ? (raw.kind as TunnelKind) : null
+  if (!kind) return 'неизвестный вид'
+  const listenPort = normalizePort(raw.listenPort)
+  if (!listenPort) return 'некорректный порт'
+  const name = typeof raw.name === 'string' ? raw.name.replace(/\s+/g, ' ').trim() : ''
+  if (name.length > LIMITS.nameLength || CONTROL_RE.test(name)) return 'некорректная подпись'
+  if (kind === 'socks') return { id: raw.id, kind, name, listenPort, host: '', port: 0, auto: raw.auto === true }
+  const host = normalizeHost(raw.host)
+  if (!host) return 'некорректный адрес назначения'
+  const port = normalizePort(raw.port)
+  if (!port) return 'некорректный порт назначения'
+  return { id: raw.id, kind, name, listenPort, host, port, auto: raw.auto === true }
 }
 
 /** Макрос из окна или с диска: текст или null, если запись повреждена. */
@@ -146,19 +210,31 @@ export function checkMacro(raw: unknown): Macro | string {
   const name = normalizeName(raw.name)
   if (!name) return 'некорректное название'
   if (typeof raw.commands !== 'string' || !raw.commands.trim() || raw.commands.length > LIMITS.macroLength) return 'нет команд'
-  const s = isObject(raw.scope) ? raw.scope : {}
-  let scope: MacroScope
-  if (s.type === 'folder' || s.type === 'session') {
-    if (!isValidId(s.id)) return 'некорректная область'
-    scope = { type: s.type, id: s.id }
-  } else if (s.type === 'local') {
-    scope = { type: 'local' }
-  } else {
-    scope = { type: 'all' }
-  }
+  const scope = checkScope(raw.scope)
+  if (!scope) return 'некорректная область'
   const hotkey = typeof raw.hotkey === 'string' && raw.hotkey && !hotkeyProblem(raw.hotkey) ? raw.hotkey : ''
   const delay = (MACRO_DELAYS as readonly number[]).includes(raw.delay as number) ? (raw.delay as number) : 0
   return { id: raw.id, name, commands: raw.commands.replace(/\r\n?/g, '\n'), enter: raw.enter !== false, delay, scope, hotkey }
+}
+
+/**
+ * Где виден макрос. Старые записи (одна папка, одна сессия, только компьютер) переводятся
+ * в выбор нескольких мест. null — запись повреждена.
+ */
+export function checkScope(raw: unknown): MacroScope | null {
+  const s = isObject(raw) ? raw : {}
+  const ids = (v: unknown) => (Array.isArray(v) ? [...new Set(v.filter(isValidId))].slice(0, LIMITS.scopeItems) : [])
+  if (s.type === 'folder' || s.type === 'session') {
+    if (!isValidId(s.id)) return null
+    return { type: 'some', local: false, folders: s.type === 'folder' ? [s.id] : [], sessions: s.type === 'session' ? [s.id] : [] }
+  }
+  if (s.type === 'local') return { type: 'some', local: true, folders: [], sessions: [] }
+  if (s.type === 'some') {
+    const scope: MacroScope = { type: 'some', local: s.local === true, folders: ids(s.folders), sessions: ids(s.sessions) }
+    // Ничего не выбрано — значит везде.
+    return scope.local || scope.folders.length || scope.sessions.length ? scope : { type: 'all' }
+  }
+  return { type: 'all' }
 }
 
 /**
@@ -252,6 +328,7 @@ export function checkTree(raw: unknown, strict: boolean): TreeCheckResult {
         expanded: item.expanded !== false,
         children: walk(item.children, depth + 1, `папка «${name}»`)
       }
+      if (SERVER_MARKS.includes(item.mark as ServerMark)) folder.mark = item.mark as ServerMark
       return folder
     }
     return reject(`${where}: неизвестный тип записи у ${label}`)
@@ -280,9 +357,20 @@ export function normalizeSettings(raw: unknown): Settings {
   const e = isObject(r.editor) ? r.editor : {}
   const m = isObject(r.monitor) ? r.monitor : {}
   const mc = isObject(r.macros) ? r.macros : {}
+  const db = isObject(r.dashboard) ? r.dashboard : {}
+  const st = isObject(r.systemThemes) ? r.systemThemes : {}
+  const sf = isObject(r.safety) ? r.safety : {}
+  const nt = isObject(r.notify) ? r.notify : {}
   const bool = (v: unknown, fallback: boolean) => (typeof v === 'boolean' ? v : fallback)
+  const servers = Array.isArray(db.servers) ? [...new Set(db.servers.filter(isValidId))].slice(0, LIMITS.dashboardServers) : d.dashboard.servers
   return {
-    theme: pick<ThemeId>(r.theme, ['graphite', 'classic', 'light'], d.theme),
+    theme: pick<ThemeChoice>(r.theme, [...THEME_IDS, 'system'], d.theme),
+    systemThemes: {
+      light: pick<ThemeId>(st.light, THEME_IDS, d.systemThemes.light),
+      dark: pick<ThemeId>(st.dark, THEME_IDS, d.systemThemes.dark)
+    },
+    accent: isHexColor(r.accent) ? r.accent.toLowerCase() : null,
+    glass: bool(r.glass, d.glass),
     layout: pick<LayoutId>(r.layout, ['stacked', 'classic', 'ide'], d.layout),
     sidebarWidth: clampNumber(r.sidebarWidth, 200, 520, d.sidebarWidth, 1),
     terminal: {
@@ -294,7 +382,9 @@ export function normalizeSettings(raw: unknown): Settings {
       scrollback: clampNumber(t.scrollback, 500, 200_000, d.terminal.scrollback, 1),
       copyOnSelect: typeof t.copyOnSelect === 'boolean' ? t.copyOnSelect : d.terminal.copyOnSelect,
       rightClickPaste: typeof t.rightClickPaste === 'boolean' ? t.rightClickPaste : d.terminal.rightClickPaste,
-      defaultShell: typeof t.defaultShell === 'string' && t.defaultShell.length <= 200 ? t.defaultShell : d.terminal.defaultShell
+      defaultShell: typeof t.defaultShell === 'string' && t.defaultShell.length <= 200 ? t.defaultShell : d.terminal.defaultShell,
+      scheme: pick<ThemeId | 'theme'>(t.scheme, [...THEME_IDS, 'theme'], d.terminal.scheme),
+      highlight: bool(t.highlight, d.terminal.highlight)
     },
     files: {
       showHidden: bool(f.showHidden, d.files.showHidden),
@@ -309,6 +399,18 @@ export function normalizeSettings(raw: unknown): Settings {
     },
     macros: {
       showBar: bool(mc.showBar, d.macros.showBar)
+    },
+    dashboard: {
+      enabled: bool(db.enabled, d.dashboard.enabled),
+      servers: [...servers],
+      range: pick<DashboardRange>(db.range, ['1h', '6h', '24h'], d.dashboard.range)
+    },
+    safety: {
+      confirmProd: bool(sf.confirmProd, d.safety.confirmProd)
+    },
+    notify: {
+      commands: bool(nt.commands, d.notify.commands),
+      servers: bool(nt.servers, d.notify.servers)
     }
   }
 }

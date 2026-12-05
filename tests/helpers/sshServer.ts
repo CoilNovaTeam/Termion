@@ -1,9 +1,11 @@
 // Локальный SSH-сервер для тестов (на базе ssh2.Server). Слушает 127.0.0.1 на свободном порту.
-// Умеет: вход по паролю/ключу/keyboard-interactive, простую оболочку и SFTP поверх настоящей
-// временной папки на диске (её корень — «/» сервера, домашняя папка — /home/tester).
+// Умеет: вход по паролю/ключу/keyboard-interactive, простую оболочку, SFTP поверх настоящей
+// временной папки на диске (её корень — «/» сервера, домашняя папка — /home/tester)
+// и проброс портов в обе стороны (direct-tcpip и tcpip-forward) — только на 127.0.0.1.
 
 import { timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
+import net from 'node:net'
 import { join, posix } from 'node:path'
 import ssh2 from 'ssh2'
 import type { Attributes, Connection, ParsedKey, ServerChannel, SFTPWrapper } from 'ssh2'
@@ -34,6 +36,14 @@ export interface TestServerOptions {
   denyExec?: boolean
   /** Запрещать смену владельца (как у обычного пользователя без прав root). */
   denyChown?: boolean
+  /** Чем этот «Linux» отличается от стандартного (для нескольких разных серверов в одном тесте). */
+  fakeLinux?: FakeLinux
+}
+
+export interface FakeLinux {
+  os?: string
+  /** Насколько занят корневой диск, %. По умолчанию 48. */
+  rootUsedPct?: number
 }
 
 export interface TestServer {
@@ -44,6 +54,8 @@ export interface TestServer {
   sizes: Array<{ cols: number; rows: number }>
   /** Строки, которые клиент ввёл в оболочку. */
   lines: string[]
+  /** Сколько раз к серверу подключались (TCP), за всё время. */
+  accepted: number
   /** Путь на диске для пути сервера (только при sftpRoot). */
   real(path: string): string
   close(): Promise<void>
@@ -86,14 +98,21 @@ const sameBuffer = (a: Buffer, b: Buffer) => a.length === b.length && timingSafe
 const MARK = '@@TERMION:'
 const started = Date.now()
 
-function content(name: string, extraSeconds: number): string[] {
+function rootLine(pct: number | undefined): string {
+  if (pct === undefined) return '/dev/vda1         40470732 18234567  20145678      48% /'
+  const total = 40470732
+  const used = Math.round((total * pct) / 100)
+  return `/dev/vda1         ${total} ${used}  ${total - used}      ${Math.round(pct)}% /`
+}
+
+function content(name: string, extraSeconds: number, fake: FakeLinux = {}): string[] {
   const t = (Date.now() - started) / 1000 + extraSeconds
   const up = 1000 + t
   switch (name) {
     case 'host':
       return ['web-1']
     case 'os':
-      return ['PRETTY_NAME="Ubuntu 24.04.1 LTS"', 'NAME="Ubuntu"', 'VERSION_ID="24.04"']
+      return [`PRETTY_NAME="${fake.os ?? 'Ubuntu 24.04.1 LTS'}"`, 'NAME="Ubuntu"', 'VERSION_ID="24.04"']
     case 'uname':
       return ['Linux 6.8.0-45-generic x86_64']
     case 'cpumodel':
@@ -120,7 +139,7 @@ function content(name: string, extraSeconds: number): string[] {
       return [
         'Filesystem     1024-blocks     Used Available Capacity Mounted on',
         'tmpfs               401236     1100    400136       1% /run',
-        '/dev/vda1         40470732 18234567  20145678      48% /',
+        rootLine(fake.rootUsedPct),
         'tmpfs              2006172        0   2006172       0% /dev/shm',
         '/dev/vda15          106858     6186    100672       6% /boot/efi',
         '/dev/loop0           65536    65536         0     100% /snap/core20/2318',
@@ -185,14 +204,14 @@ function content(name: string, extraSeconds: number): string[] {
 }
 
 /** Вывод, который вернул бы настоящий Linux на этот скрипт. Перед ним — «мусор» из .bashrc. */
-export function fakeLinuxOutput(script: string): string {
+export function fakeLinuxOutput(script: string, fake?: FakeLinux): string {
   const out = ['Welcome! (вывод .bashrc, который нужно пропустить)']
   let afterSleep = false
   for (const line of script.split('\n')) {
     if (line.startsWith('sleep ')) afterSleep = true
     const m = /^echo '@@TERMION:([\w]+)'$/.exec(line.trim())
     if (!m) continue
-    out.push(`${MARK}${m[1]}`, ...content(m[1], afterSleep ? 0.5 : 0))
+    out.push(`${MARK}${m[1]}`, ...content(m[1], afterSleep ? 0.5 : 0, fake))
   }
   return out.join('\n') + '\n'
 }
@@ -241,6 +260,22 @@ function runShell(
             prompt()
           }
           pump()
+          return
+        }
+        if (/^wait \d+$/.test(cmd)) {
+          // Долгая команда: приглашение вернётся через указанное число миллисекунд.
+          setTimeout(() => {
+            if (stream.writable) {
+              stream.write('done\r\n')
+              prompt()
+            }
+          }, Math.min(Number(cmd.slice(5)), 60_000))
+          return
+        }
+        if (cmd === 'altscreen on' || cmd === 'altscreen off') {
+          // Как полноэкранная программа (mc, nano): терминал переходит на второй экран и обратно.
+          stream.write(cmd.endsWith('on') ? '\x1b[?1049h' : '\x1b[?1049l')
+          prompt()
           return
         }
         if (cmd === 'size') {
@@ -455,6 +490,68 @@ function serveSftp(sftp: SFTPWrapper, server: TestServer, opts: TestServerOption
   )
 }
 
+// ---------- проброс портов ----------
+
+/** Соединить два потока в обе стороны и закрыть оба, когда закрылся один. */
+function link(a: net.Socket | ServerChannel, b: net.Socket | ServerChannel): void {
+  const close = () => {
+    a.destroy()
+    b.destroy()
+  }
+  a.on('error', close)
+  b.on('error', close)
+  a.on('close', close)
+  b.on('close', close)
+  a.pipe(b).pipe(a)
+}
+
+/**
+ * Как sshd: direct-tcpip — соединиться с адресом от имени клиента (ssh -L, -D);
+ * tcpip-forward — слушать порт на «сервере» и отдавать соединения клиенту (ssh -R).
+ * Порты сервера слушаются только на 127.0.0.1.
+ */
+function serveForwarding(client: Connection): void {
+  const listeners = new Map<string, net.Server>()
+  client.on('tcpip', (accept, reject, info) => {
+    const sock = net.connect(info.destPort, info.destIP)
+    let opened = false
+    sock.once('connect', () => {
+      opened = true
+      link(sock, accept())
+    })
+    sock.on('error', () => {
+      if (!opened) reject()
+    })
+  })
+  client.on('request', (accept, reject, name, info) => {
+    const key = `${info.bindAddr}:${info.bindPort}`
+    if (name === 'cancel-tcpip-forward') {
+      const server = listeners.get(key)
+      listeners.delete(key)
+      server?.close()
+      return server ? accept?.() : reject?.()
+    }
+    if (name !== 'tcpip-forward' || listeners.has(key)) return reject?.()
+    const server = net.createServer((sock) => {
+      sock.on('error', () => undefined)
+      const port = (server.address() as net.AddressInfo).port
+      client.forwardOut(info.bindAddr, info.bindPort || port, sock.remoteAddress ?? '127.0.0.1', sock.remotePort ?? 0, (err, ch) => {
+        if (err) return sock.destroy()
+        link(sock, ch)
+      })
+    })
+    server.once('error', () => reject?.())
+    server.listen(info.bindPort, '127.0.0.1', () => {
+      listeners.set(key, server)
+      accept?.((server.address() as net.AddressInfo).port)
+    })
+  })
+  client.on('close', () => {
+    for (const server of listeners.values()) server.close()
+    listeners.clear()
+  })
+}
+
 export async function startTestServer(opts: TestServerOptions = {}): Promise<TestServer> {
   const hostPrivate = opts.hostKey ?? ed25519Pair().private
   const parsedHost = utils.parseKey(hostPrivate)
@@ -472,6 +569,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
     hostKeyBase64: hostKey.getPublicSSH().toString('base64'),
     sizes: [],
     lines: [],
+    accepted: 0,
     real: (path) => {
       if (!root) throw new Error('SFTP не включён')
       return join(root, ...posix.normalize('/' + path).split('/').filter(Boolean))
@@ -481,6 +579,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
 
   const server = new Server({ hostKeys: [hostPrivate] }, (client) => {
     connections.add(client)
+    state.accepted++
     client.on('close', () => connections.delete(client))
     client.on('error', () => undefined)
     client.on('authentication', (ctx) => {
@@ -506,6 +605,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
       return ctx.reject(methods)
     })
     client.on('ready', () => {
+      serveForwarding(client)
       client.on('session', (accept) => {
         let size = { cols: 80, rows: 24 }
         const session = accept()
@@ -527,9 +627,21 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
           const chunks: Buffer[] = []
           stream.on('data', (d: Buffer) => chunks.push(d))
           stream.on('end', () => {
-            stream.write(fakeLinuxOutput(Buffer.concat(chunks).toString('utf8')))
-            stream.exit(0)
-            stream.end()
+            const script = Buffer.concat(chunks).toString('utf8')
+            const output = fakeLinuxOutput(script, opts.fakeLinux)
+            const reply = () => {
+              try {
+                stream.write(output)
+                stream.exit(0)
+                stream.end()
+              } catch {
+                // клиент уже отключился
+              }
+            }
+            // Как настоящий sh: «sleep 0.5» в скрипте — ответ через полсекунды. Иначе вторые показания
+            // (они на 0,5 с «впереди») оказались бы в будущем, и следующий замер шёл бы назад во времени.
+            if (/^sleep /m.test(script)) setTimeout(reply, 500)
+            else reply()
           })
         })
         session.on('sftp', (acceptSftp, rejectSftp) => {

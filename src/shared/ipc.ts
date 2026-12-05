@@ -7,6 +7,8 @@ export const IPC = {
   appCloseAck: 'app:close-ack',
   appCloseReady: 'app:close-ready',
   evBeforeClose: 'app:ev:before-close',
+  appNotify: 'app:notify',
+  evNotifyClick: 'app:ev:notify-click',
 
   sessionsLoad: 'sessions:load',
   sessionsSave: 'sessions:save',
@@ -34,6 +36,17 @@ export const IPC = {
   localShells: 'local:shells',
   localOpen: 'local:open',
   sshPromptResponse: 'ssh:prompt-response',
+  sshTunnelStart: 'ssh:tunnel-start',
+  sshTunnelStop: 'ssh:tunnel-stop',
+  sshTunnels: 'ssh:tunnels',
+
+  monitorWatch: 'monitor:watch',
+  monitorSnapshot: 'monitor:snapshot',
+  monitorRetry: 'monitor:retry',
+  usageLoad: 'usage:load',
+  usageAddFile: 'usage:add-file',
+  usageMoveFiles: 'usage:move-files',
+  evMonitor: 'monitor:ev:update',
 
   sftpCall: 'sftp:call',
   sftpCancelTransfer: 'sftp:cancel-transfer',
@@ -47,5 +60,6 @@ export const IPC = {
   evSshNotice: 'ssh:ev:notice',
   evSshInfo: 'ssh:ev:info',
   evSshPrompt: 'ssh:ev:prompt',
-  evSshPromptCancel: 'ssh:ev:prompt-cancel'
+  evSshPromptCancel: 'ssh:ev:prompt-cancel',
+  evSshTunnel: 'ssh:ev:tunnel'
 } as const

@@ -9,21 +9,32 @@ export interface MacroTarget {
   sessionId: string
 }
 
-/** Папка или сессия, к которой привязан макрос, удалена — тогда макрос виден везде (с пометкой). */
+/** Выбранные папки и сессии, которые ещё есть в дереве. */
+export function scopeTargets(macro: Macro, tree: readonly TreeNode[]): { folders: string[]; sessions: string[] } {
+  if (macro.scope.type !== 'some') return { folders: [], sessions: [] }
+  const exists = (id: string, type: TreeNode['type']) => locate(tree, id)?.node.type === type
+  return {
+    folders: macro.scope.folders.filter((id) => exists(id, 'folder')),
+    sessions: macro.scope.sessions.filter((id) => exists(id, 'session'))
+  }
+}
+
+/** Все выбранные папки и сессии удалены (и компьютер не выбран) — тогда макрос виден везде, с пометкой. */
 export function scopeMissing(macro: Macro, tree: readonly TreeNode[]): boolean {
-  if (macro.scope.type !== 'folder' && macro.scope.type !== 'session') return false
-  const found = locate(tree, macro.scope.id)
-  return !found || found.node.type !== macro.scope.type
+  const { scope } = macro
+  if (scope.type !== 'some' || scope.local || (!scope.folders.length && !scope.sessions.length)) return false
+  const live = scopeTargets(macro, tree)
+  return !live.folders.length && !live.sessions.length
 }
 
 /** Виден ли макрос во вкладке (и работает ли там его горячая клавиша). */
 export function macroApplies(macro: Macro, target: MacroTarget, tree: readonly TreeNode[]): boolean {
   const { scope } = macro
   if (scope.type === 'all' || scopeMissing(macro, tree)) return true
-  if (scope.type === 'local') return target.local
-  if (target.local || !target.sessionId) return false
-  if (scope.type === 'session') return scope.id === target.sessionId
-  return isInside(tree, scope.id, target.sessionId)
+  if (target.local) return scope.local
+  if (!target.sessionId) return false
+  if (scope.sessions.includes(target.sessionId)) return true
+  return scope.folders.some((id) => isInside(tree, id, target.sessionId))
 }
 
 /**

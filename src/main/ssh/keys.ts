@@ -1,5 +1,5 @@
 // Приватные ключи: поиск стандартных ключей и разбор с фразой-паролем.
-// Поддерживаются форматы OpenSSH (новый и PEM) и PuTTY (.ppk).
+// Поддерживаются форматы OpenSSH (новый и PEM) и .ppk.
 
 import { join } from 'node:path'
 import { utils, type ParsedKey } from 'ssh2'

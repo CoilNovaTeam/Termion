@@ -14,6 +14,9 @@ export function TitleBar() {
         <kbd>Ctrl K</kbd>
       </button>
       <div className="titlebar-spacer" />
+      <button className="titlebar-btn" title="Горячие клавиши (F1)" aria-label="Горячие клавиши" onClick={() => openDialog({ type: 'hotkeys' })}>
+        <Icon name="keyboard" />
+      </button>
       <button className="titlebar-btn" title="Настройки (Ctrl+,)" onClick={() => openDialog({ type: 'settings' })}>
         <Icon name="gear" />
       </button>

@@ -66,7 +66,7 @@ const base = EditorView.theme({
   '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'var(--e-sel)' },
   '.cm-foldPlaceholder': { backgroundColor: 'var(--bg-panel-2)', border: '1px solid var(--border-strong)', color: 'var(--text-dim)' },
   '.cm-foldGutter .cm-gutterElement': { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '16px', color: 'var(--e-gutter)', cursor: 'pointer' },
-  // Как в VS Code: значки сворачивания видны при наведении на поле слева; свёрнутые — всегда.
+  // Значки сворачивания видны при наведении на поле слева, у свёрнутых блоков — всегда.
   '.cm-fold-marker': { display: 'grid', placeItems: 'center', opacity: '0', transition: 'opacity 0.15s, transform 0.12s' },
   '.cm-fold-marker.open': { transform: 'rotate(90deg)' },
   '.cm-gutters:hover .cm-fold-marker, .cm-fold-marker:not(.open)': { opacity: '1' },

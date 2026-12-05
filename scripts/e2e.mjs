@@ -2,21 +2,25 @@
 // Запуск: npm run e2e (сначала собирает программу). Скриншоты — в test-results/e2e.
 // Данные программы пишутся во временную папку, настоящие сессии не затрагиваются.
 
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import electronPath from 'electron'
 import { _electron as electron } from 'playwright-core'
-import { startTestServer, TEST_HOME, TEST_USER } from '../tests/helpers/sshServer.ts'
+import { generateKey, startTestServer, TEST_HOME, TEST_USER } from '../tests/helpers/sshServer.ts'
 
 const root = resolve(fileURLToPath(import.meta.url), '../..')
 const shots = join(root, 'test-results', 'e2e')
 mkdirSync(shots, { recursive: true })
+// Старые скриншоты убираем, чтобы в папке были только снимки этого прогона.
+for (const name of readdirSync(shots)) if (name.endsWith('.png')) rmSync(join(shots, name), { force: true })
 const dataDir = mkdtempSync(join(tmpdir(), 'termion-e2e-'))
 const sftpRoot = mkdtempSync(join(tmpdir(), 'termion-e2e-sftp-'))
 const localDir = mkdtempSync(join(tmpdir(), 'termion-e2e-local-'))
+const keyDir = mkdtempSync(join(tmpdir(), 'termion-e2e-keys-'))
 const PASSWORD = 'e2e-secret-пароль'
 
 let step = 0
@@ -28,6 +32,9 @@ const fail = (msg) => {
 // TERMION_E2E_EXE=dist/win-unpacked/Termion.exe — проверить собранную программу, а не версию для разработки.
 const packagedExe = process.env.TERMION_E2E_EXE ? resolve(root, process.env.TERMION_E2E_EXE) : null
 
+/** Запущенная программа — чтобы закрыть её и при ошибке (иначе процесс теста не завершится). */
+let current = null
+
 async function launch() {
   const app = await electron.launch({
     executablePath: packagedExe ?? electronPath,
@@ -36,8 +43,71 @@ async function launch() {
     env: { ...process.env, TERMION_DATA_DIR: dataDir, ELECTRON_ENABLE_LOGGING: '0' }
   })
   const win = await app.firstWindow()
+  current = { app, win, proc: app.process() }
   await win.waitForSelector('.app', { timeout: 20_000 })
+  // Уведомления Windows не показываем на рабочем столе, а запоминаем — тест их проверит.
+  await app.evaluate(({ Notification }) => {
+    globalThis.e2eNotes = []
+    Notification.prototype.show = function () {
+      globalThis.e2eNotes.push({ title: this.title, body: this.body })
+    }
+  })
   return { app, win }
+}
+
+/** Уведомления Windows, которые программа показала бы. */
+const notes = (app) => app.evaluate(() => globalThis.e2eNotes)
+
+/**
+ * Сообщение: при окне на переднем плане — внутри окна, иначе — уведомление Windows.
+ * Возвращает, где оно оказалось.
+ */
+async function waitNotice(app, win, text, timeout = 15_000) {
+  let where = null
+  await until(
+    async () => {
+      if (await win.locator('.toast', { hasText: text }).count()) where = 'toast'
+      else if ((await notes(app)).some((n) => `${n.title}. ${n.body}`.includes(text))) where = 'windows'
+      return !!where
+    },
+    `нет уведомления «${text}»`,
+    timeout
+  )
+  return where
+}
+
+/** Свободный порт на 127.0.0.1. */
+async function freePort() {
+  const srv = createServer()
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  const { port } = srv.address()
+  await new Promise((r) => srv.close(r))
+  return port
+}
+
+/** Отправить строку на порт и дождаться её обратно (эхо). */
+function roundTrip(port, text) {
+  return new Promise((resolve, reject) => {
+    const sock = connect(port, '127.0.0.1', () => sock.write(text))
+    let got = ''
+    sock.setEncoding('utf8')
+    const timer = setTimeout(() => {
+      sock.destroy()
+      reject(new Error('нет ответа'))
+    }, 5000)
+    sock.on('data', (d) => {
+      got += d
+      if (got.length >= text.length) {
+        clearTimeout(timer)
+        sock.end()
+        resolve(got)
+      }
+    })
+    sock.on('error', (err) => {
+      clearTimeout(timer)
+      reject(err)
+    })
+  })
 }
 
 const shot = (win, name) => win.screenshot({ path: join(shots, `${name}.png`) })
@@ -200,7 +270,128 @@ async function typeInTerminal(win, text) {
   await win.keyboard.press('Enter')
 }
 
-const server = await startTestServer({ password: PASSWORD, sftpRoot })
+// ---------- обзор серверов: выдуманные серверы и история за сутки ----------
+
+const MIN = 60_000
+const HOUR = 60 * MIN
+
+/** Псевдослучайные числа с зерном — графики одинаковые от запуска к запуску. */
+function random(seed) {
+  let s = seed >>> 0
+  return () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32
+}
+
+const r2 = (v) => Math.round(v * 100) / 100
+const clampPct = (v) => Math.max(0, Math.min(100, v))
+
+/**
+ * Поминутная история за сутки: дневной ритм нагрузки, шум, всплески, перерывы (программа была
+ * закрыта, сервер недоступен). Последние три часа плавно сходятся к тому, что отдаёт тестовый сервер.
+ * Формат точки — как в monitor-history.json: [время, замеров, ЦП, память, диск, приём, отдача, нагрузка].
+ */
+function fakeHistory(now, { seed, cpu, mem, disk, live, gaps = [], spikes = [] }) {
+  const rnd = random(seed)
+  const end = Math.floor(now / MIN) * MIN // текущую минуту дополнят живые замеры
+  const points = []
+  for (let t = end - 24 * HOUR + MIN; t < end; t += MIN) {
+    const ago = now - t
+    if (gaps.some(([from, to]) => ago <= from && ago >= to)) continue
+    const d = new Date(t)
+    const hour = d.getHours() + d.getMinutes() / 60
+    const day = Math.max(0, Math.sin(((hour - 7) / 16) * Math.PI)) // рабочий день 7:00–23:00
+    const spike = spikes.some(([at, len]) => ago <= at && ago >= at - len) ? 45 + rnd() * 20 : 0
+    const near = Math.max(0, 1 - ago / (3 * HOUR))
+    const blend = near * near * (3 - 2 * near) // плавно, без ступеньки в конце
+    const mix = (v, target) => v + (target - v) * blend
+    const c = clampPct(mix(cpu[0] + cpu[1] * day + (rnd() - 0.5) * 8 + spike, live.cpu))
+    const m = clampPct(mix(mem[0] + mem[1] * day + (rnd() - 0.5) * 3, live.mem))
+    const k = mix(disk[0] + (disk[1] - disk[0]) * (1 - ago / (24 * HOUR)), live.disk)
+    const rx = Math.round((40 + 600 * day * rnd()) * 1024)
+    const tx = Math.round((5 + 120 * day * rnd()) * 1024)
+    points.push([t, 12, r2(c), r2(m), r2(k), rx, tx, r2((c / 100) * 2 * (0.8 + rnd() * 0.4))])
+  }
+  return points
+}
+
+/** Что отдают тестовые серверы прямо сейчас (см. tests/helpers/sshServer.ts). */
+const LIVE = { cpu: 25, mem: 30.2, disk: 47.5 }
+const LIVE_FULL = { ...LIVE, disk: 93 }
+
+const DEMO = {
+  web: { id: 'e2e-web-01', name: 'web-01' },
+  db: { id: 'e2e-db-main', name: 'db-main' },
+  backup: { id: 'e2e-backup', name: 'backup' },
+  old: { id: 'e2e-old-vps', name: 'old-vps' },
+  staging: { id: 'e2e-staging', name: 'staging' }
+}
+
+/** Сессии, ключ второго сервера, история подключений и графиков — пока программа закрыта. */
+function seedDashboard() {
+  const now = Date.now()
+  const node = (demo, port, auth) => ({
+    type: 'session',
+    ...demo,
+    host: '127.0.0.1',
+    port,
+    username: TEST_USER,
+    auth,
+    keyPath: auth === 'key' ? clientKeyPath : ''
+  })
+  const sessionsPath = join(dataDir, 'sessions.json')
+  const sessions = JSON.parse(readFileSync(sessionsPath, 'utf8'))
+  sessions.tree.push(
+    node(DEMO.web, server.port, 'key'),
+    node(DEMO.db, server2.port, 'key'),
+    node(DEMO.backup, server.port, 'password'), // пароль не сохранён — «нужен вход»
+    node(DEMO.old, 1, 'key'), // никто не слушает — «недоступен»
+    node(DEMO.staging, server.port, 'key')
+  )
+  writeFileSync(sessionsPath, JSON.stringify(sessions, null, 2))
+
+  // Второй сервер с тем же ключом: доверие переносим, как будто ключ уже подтверждали.
+  const knownPath = join(dataDir, 'known_hosts.json')
+  const known = JSON.parse(readFileSync(knownPath, 'utf8'))
+  known.hosts[`[127.0.0.1]:${server2.port}`] = known.hosts[`[127.0.0.1]:${server.port}`]
+  writeFileSync(knownPath, JSON.stringify(known, null, 2))
+
+  const usagePath = join(dataDir, 'usage.json')
+  const usage = existsSync(usagePath) ? JSON.parse(readFileSync(usagePath, 'utf8')) : { version: 1, visits: {} }
+  const visits = (n, everyHours) => Array.from({ length: n }, (_, i) => now - (n - i) * everyHours * HOUR)
+  Object.assign(usage.visits, {
+    [DEMO.web.id]: visits(15, 20),
+    [DEMO.db.id]: visits(12, 30),
+    [DEMO.backup.id]: visits(6, 60),
+    [DEMO.old.id]: visits(4, 100)
+  })
+  writeFileSync(usagePath, JSON.stringify(usage))
+
+  const historyPath = join(dataDir, 'monitor-history.json')
+  const history = existsSync(historyPath) ? JSON.parse(readFileSync(historyPath, 'utf8')) : { version: 1, series: {} }
+  const testId = sessions.tree.find((n) => n.type === 'folder').children[0].id
+  const real = history.series[testId] ?? []
+  const firstReal = real.length ? real[0][0] : now
+  history.series[testId] = [
+    ...fakeHistory(now, { seed: 1, cpu: [8, 22], mem: [24, 10], disk: [46.8, 47.5], live: LIVE, gaps: [[19 * HOUR, 15 * HOUR]] }).filter((p) => p[0] < firstReal),
+    ...real
+  ]
+  Object.assign(history.series, {
+    [DEMO.web.id]: fakeHistory(now, { seed: 2, cpu: [12, 38], mem: [38, 18], disk: [46, 47.5], live: LIVE, spikes: [[5 * HOUR, 25 * MIN], [13 * HOUR, 12 * MIN]] }),
+    [DEMO.db.id]: fakeHistory(now, { seed: 3, cpu: [20, 30], mem: [72, 12], disk: [87.5, 93], live: LIVE_FULL, spikes: [[3 * HOUR, 40 * MIN]] }),
+    [DEMO.backup.id]: fakeHistory(now, { seed: 4, cpu: [4, 6], mem: [18, 4], disk: [70, 71], live: LIVE, gaps: [[8 * HOUR, 0]], spikes: [[20 * HOUR, 90 * MIN]] }),
+    [DEMO.old.id]: fakeHistory(now, { seed: 5, cpu: [30, 25], mem: [55, 10], disk: [79, 80], live: LIVE, gaps: [[3 * HOUR, 0]] })
+  })
+  writeFileSync(historyPath, JSON.stringify(history))
+}
+
+// Вход по ключу — для серверов обзора (фоновое подключение пароль не спрашивает).
+const clientKey = generateKey()
+const clientKeyPath = join(keyDir, 'id_ed25519')
+writeFileSync(clientKeyPath, clientKey.private)
+const hostKey = generateKey().private
+
+const server = await startTestServer({ password: PASSWORD, sftpRoot, hostKey, clientKeys: [clientKey.parsed] })
+// Второй «сервер» для обзора: другой Linux и почти заполненный диск.
+const server2 = await startTestServer({ hostKey, clientKeys: [clientKey.parsed], fakeLinux: { os: 'Debian GNU/Linux 12 (bookworm)', rootUsedPct: 93 } })
 seedServerFiles(server)
 console.log(`Тестовый SSH-сервер: 127.0.0.1:${server.port}; данные: ${dataDir}`)
 console.log(`Программа: ${packagedExe ?? 'версия для разработки (out/)'}`)
@@ -540,7 +731,8 @@ try {
 
   // ---------- повторное подключение без вопросов ----------
   await win.keyboard.press('Control+Shift+W')
-  await win.locator('.empty').waitFor()
+  // Вкладок нет — на экране обзор. Он пуст, пока серверы не добавлены, и лишь подсказывает, с чем вы работали.
+  await win.locator('.db .db-welcome .db-chip', { hasText: 'Тестовый сервер' }).waitFor()
   await win.locator('.row.sess', { hasText: 'Тестовый сервер' }).dblclick()
   await waitStatus(win, 'Подключено')
   if (await win.locator('.overlay').count()) fail('при повторном подключении появился вопрос')
@@ -572,11 +764,304 @@ try {
   await win.keyboard.press('Escape')
   log('Контекстное меню сессии')
 
+  // ---------- метка «Боевой» ----------
+  await win.locator('.row.folder', { hasText: 'Продакшн' }).click({ button: 'right' })
+  await win.locator('.ctx-item', { hasText: 'Изменить: название и метка' }).click()
+  const folderModal = win.locator('.modal', { hasText: 'Папка «Продакшн»' })
+  await folderModal.waitFor()
+  await folderModal.getByRole('radio', { name: 'Боевой', exact: true }).click()
+  await shot(win, 'm1-folder-mark')
+  await folderModal.getByRole('button', { name: 'Сохранить' }).click()
+  await folderModal.waitFor({ state: 'detached' })
+  const prodFolder = (d) => d.tree?.find((n) => n.type === 'folder')?.mark === 'prod'
+  if (!prodFolder(await readJsonWhen(join(dataDir, 'sessions.json'), prodFolder))) fail('метка папки не сохранилась в sessions.json')
+  await win.locator('.tab.is-term[data-mark="prod"]').waitFor()
+  await win.locator('.row.sess[data-mark="prod"]').waitFor()
+  await win.locator('.term-view.active[data-mark="prod"] .term-frame').waitFor()
+  await win.locator('.status .st-mark', { hasText: 'Боевой' }).waitFor()
+  await shot(win, 'm2-prod-tab')
+  log('Метка «Боевой» у папки: полоса на вкладке и в списке, рамка у терминала, значок в строке состояния')
+
+  const setClipboard = (text) => app.evaluate(({ clipboard }, t) => clipboard.writeText(t), text)
+  const clickTerminal = () => win.locator('.term-view.active .xterm').click({ position: { x: 200, y: 120 } })
+  const pasteAsk = win.locator('.modal', { hasText: 'Вставить на боевой сервер?' })
+  await setClipboard('echo single-line')
+  await clickTerminal()
+  await win.keyboard.press('Control+V')
+  await win.waitForTimeout(300)
+  if (await pasteAsk.count()) fail('одна строка без перевода строки — вопрос не нужен')
+  await win.keyboard.press('Enter')
+  await waitServerLine(server, 'echo single-line')
+  await setClipboard('echo paste-one\necho paste-two\n')
+  await clickTerminal()
+  await win.keyboard.press('Control+V')
+  await pasteAsk.waitFor()
+  const previewText = await pasteAsk.locator('.confirm-preview').innerText()
+  if (!previewText.includes('echo paste-one') || !previewText.includes('echo paste-two')) fail(`в вопросе не видно, что будет вставлено: ${previewText}`)
+  if (!(await pasteAsk.innerText()).includes('Текст из 2 строк')) fail('в вопросе о вставке нет числа строк')
+  await shot(win, 'm3-prod-paste')
+  await pasteAsk.getByRole('button', { name: 'Отмена' }).click()
+  await pasteAsk.waitFor({ state: 'detached' })
+  await win.waitForTimeout(400)
+  if (server.lines.includes('echo paste-one')) fail('после «Отмена» текст всё равно ушёл на боевой сервер')
+  await clickTerminal()
+  await win.keyboard.press('Control+V')
+  await pasteAsk.getByRole('button', { name: 'Вставить', exact: true }).click()
+  await waitServerLine(server, 'echo paste-one')
+  await waitServerLine(server, 'echo paste-two')
+  log('Боевой сервер: вставка нескольких строк — вопрос с текстом; «Отмена» ничего не отправляет; одна строка — без вопроса')
+
+  const macroRuns = countLine('echo macro-one')
+  await win.locator('.macros .chip', { hasText: 'Проверка сервера' }).click()
+  const macroAsk = win.locator('.modal', { hasText: 'Выполнить макрос на боевом сервере?' })
+  await macroAsk.waitFor()
+  if (!(await macroAsk.locator('.confirm-preview').innerText()).includes('echo macro-two')) fail('в вопросе о макросе нет его команд')
+  await shot(win, 'm4-prod-macro')
+  await macroAsk.getByRole('button', { name: 'Выполнить', exact: true }).click()
+  await until(() => countLine('echo macro-one') === macroRuns + 1, 'макрос после подтверждения не выполнился')
+  await waitServerLine(server, 'echo macro-two')
+  log('Боевой сервер: макрос выполняется только после подтверждения')
+
+  // ---------- поиск по выводу и подсветка ошибок ----------
+  await typeInTerminal(win, 'deploy failed: error 42, warning: disk')
+  await waitServerLine(server, 'deploy failed: error 42, warning: disk')
+  await until(async () => (await win.locator('.term-view.active .xterm-decoration').count()) >= 3, 'error, failed и warning в выводе не подсвечены')
+  await win.keyboard.press('Control+Shift+F')
+  const tsearch = win.locator('.term-view.active .tsearch')
+  await tsearch.waitFor()
+  await win.keyboard.type('error 42')
+  const tsCount = tsearch.locator('.ts-count')
+  await until(async () => /^\d+ из \d+$|^\d+\+$/.test((await tsCount.innerText()).trim()), async () => `поиск по выводу: «${await tsCount.innerText()}»`)
+  await win.keyboard.press('Enter')
+  await shot(win, 'n1-search')
+  await win.keyboard.press('Escape')
+  await tsearch.waitFor({ state: 'detached' })
+  log('Поиск по выводу (Ctrl+Shift+F): «N из M», Enter — следующее; error, failed, warning подсвечены')
+
+  // ---------- палитра Ctrl+P ----------
+  await clickTerminal()
+  await win.keyboard.press('Control+P')
+  const pal = win.locator('.pl')
+  await pal.waitFor()
+  await pal.getByText('Недавние файлы', { exact: true }).waitFor()
+  await pal.locator('.pl-item', { hasText: 'config.yml' }).waitFor()
+  for (const gone of ['hello.sh', 'run.sh']) if (await pal.locator('.pl-item', { hasText: gone }).count()) fail(`в недавних остался переименованный/удалённый ${gone}`)
+  await win.waitForTimeout(250)
+  await shot(win, 'p1-palette')
+  await win.keyboard.type('legacy')
+  await pal.locator('.pl-item.sel', { hasText: 'legacy.txt' }).waitFor()
+  await win.keyboard.press('Enter')
+  await pal.waitFor({ state: 'detached' })
+  await win.locator('.tab.is-file.active', { hasText: 'legacy.txt' }).waitFor()
+  await editorLine('Пока').waitFor()
+  const recent = (d) => Array.isArray(d.files) && d.files.some((f) => f.path.endsWith('/legacy.txt')) && d.files.some((f) => f.path.endsWith('/config.yml'))
+  if (!recent(await readJsonWhen(join(dataDir, 'usage.json'), recent))) fail('недавние файлы не сохранены в usage.json')
+  await win.keyboard.press('Control+Shift+W')
+  await win.locator('.tab.is-file').waitFor({ state: 'detached' })
+  await win.keyboard.press('Control+Shift+P')
+  await pal.waitFor()
+  await win.keyboard.type('>полноч')
+  await pal.locator('.pl-item.sel', { hasText: 'Тема: Полночь' }).waitFor()
+  await win.waitForTimeout(250)
+  await shot(win, 'p2-palette-actions')
+  await win.keyboard.press('Enter')
+  const midnight = (d) => d.theme === 'midnight'
+  if (!midnight(await readJsonWhen(join(dataDir, 'settings.json'), midnight))) fail('тема из палитры не применилась')
+  await typeInTerminal(win, 'after palette')
+  await waitServerLine(server, 'after palette')
+  log('Палитра (Ctrl+P в терминале, Ctrl+Shift+P): недавние файлы открываются, «>» — действия и темы; на сервер ничего лишнего не ушло')
+
+  // ---------- справка по горячим клавишам (F1) ----------
+  await clickTerminal()
+  await win.keyboard.press('F1')
+  const help = win.locator('.modal', { hasText: 'Горячие клавиши' })
+  await help.waitFor()
+  for (const title of ['Основное', 'Вкладки', 'Терминал', 'Редактор файлов', 'Список сессий', 'Файлы на сервере', 'Палитра команд', 'Ваши макросы'])
+    await help.getByRole('region', { name: title }).waitFor()
+  const macroHelp = help.getByRole('region', { name: 'Ваши макросы' }).locator('.hk-row', { hasText: 'Проверка сервера' })
+  if ((await macroHelp.locator('kbd').allInnerTexts()).join('+') !== 'Ctrl+Alt+1') fail('в справке нет сочетания макроса Ctrl+Alt+1')
+  await win.waitForTimeout(250)
+  await shot(win, 'p3-hotkeys')
+  await win.keyboard.press('Escape')
+  await help.waitFor({ state: 'detached' })
+  await win.getByRole('button', { name: 'Горячие клавиши', exact: true }).click()
+  await help.waitFor()
+  await win.keyboard.press('Escape')
+  await help.waitFor({ state: 'detached' })
+  // В полноэкранной программе F1 — её собственная справка: окно не открывается, клавиша уходит на сервер.
+  await typeInTerminal(win, 'altscreen on')
+  await waitServerLine(server, 'altscreen on')
+  await win.waitForTimeout(300)
+  await win.keyboard.press('F1')
+  await win.waitForTimeout(400)
+  if (await help.count()) fail('в полноэкранной программе F1 открыл справку вместо программы')
+  await win.keyboard.press('Enter')
+  await waitServerLine(server, '\x1bOP')
+  await typeInTerminal(win, 'altscreen off')
+  await waitServerLine(server, 'altscreen off')
+  log('Справка (F1 и кнопка в заголовке): все разделы и сочетания макросов; в полноэкранной программе F1 уходит ей')
+
+  // ---------- терминалы рядом и ввод во все ----------
+  const mainTab = win.locator('.tab.is-term').first()
+  await win.keyboard.press('Control+Shift+D')
+  const dupTab = win.locator('.tab.is-term', { hasText: 'Тестовый сервер (2)' })
+  await dupTab.waitFor()
+  await waitStatus(win, 'Подключено')
+  await mainTab.click({ button: 'right' })
+  await win.locator('.ctx-item', { hasText: 'Показать рядом с «Тестовый сервер (2)»' }).click()
+  await win.locator('.split-bar', { hasText: 'Терминалы рядом · 2' }).waitFor()
+  if ((await win.locator('.term-view.in-split').count()) !== 2) fail('рядом показано не два терминала')
+  await win.waitForTimeout(400)
+  await shot(win, 'q1-split')
+  await win.locator('.split-bar button', { hasText: 'Ввод во все' }).click()
+  const castAsk = win.locator('.modal', { hasText: 'Ввод во все терминалы?' })
+  await castAsk.waitFor()
+  await castAsk.getByRole('button', { name: 'Включить' }).click()
+  await win.locator('.split-bar.casting').waitFor()
+  await win.locator('.term-view.focused .xterm').click({ position: { x: 150, y: 100 } })
+  await win.keyboard.type('to-all-panes', { delay: 8 })
+  await win.keyboard.press('Enter')
+  await until(() => countLine('to-all-panes') === 2, () => `ввод во все: сервер получил строку ${countLine('to-all-panes')} раз`)
+  await win.waitForTimeout(300)
+  await shot(win, 'q2-broadcast')
+  await win.locator('.split-bar button', { hasText: 'Разъединить' }).click()
+  await win.locator('.split-bar').waitFor({ state: 'detached' })
+  log('Терминалы рядом: два терминала одной кнопкой; ввод во все (на боевом — с вопросом) доходит в обе сессии')
+
+  // ---------- уведомление о долгой команде ----------
+  await mainTab.click()
+  await typeInTerminal(win, 'wait 10500')
+  await dupTab.click()
+  await mainTab.locator('.tab-badge').waitFor({ timeout: 25_000 })
+  const doneWhere = await waitNotice(app, win, 'команда завершилась')
+  await shot(win, 'r1-command-done')
+  if (doneWhere === 'toast') await win.locator('.toast', { hasText: 'команда завершилась' }).locator('.toast-act').click()
+  else await mainTab.click()
+  await win.locator('.tab.is-term.active .tab-badge').waitFor({ state: 'detached' })
+  if (!(await mainTab.getAttribute('class')).includes('active')) fail('«Перейти» не открыл вкладку с завершённой командой')
+  log(`Долгая команда в фоновой вкладке: отметка на вкладке и ${doneWhere === 'toast' ? 'сообщение в окне' : 'уведомление Windows'}; переход снимает отметку`)
+  await dupTab.click()
+  await win.keyboard.press('Control+Shift+W')
+  await dupTab.waitFor({ state: 'detached' })
+
+  // ---------- туннель ----------
+  const echoServer = createServer((sock) => sock.pipe(sock))
+  await new Promise((r) => echoServer.listen(0, '127.0.0.1', r))
+  const echoPort = echoServer.address().port
+  const tunnelPort = await freePort()
+  await win.locator('.status button[aria-label="Туннели"]').click()
+  const tn = win.locator('.modal', { hasText: 'Туннели — «Тестовый сервер»' })
+  await tn.waitFor()
+  await tn.getByRole('button', { name: 'Добавить туннель' }).click()
+  await tn.getByLabel('Порт на компьютере').fill(String(tunnelPort))
+  await tn.getByLabel('Куда: адрес, видный с сервера').fill('127.0.0.1')
+  await tn.getByLabel('Порт', { exact: true }).fill(String(echoPort))
+  await tn.getByLabel('Подпись — необязательно').fill('База данных')
+  await shot(win, 's1-tunnel-form')
+  await tn.getByRole('button', { name: 'Сохранить туннель' }).click()
+  const tnRow = tn.locator('.tn-row', { hasText: 'База данных' })
+  await tnRow.waitFor()
+  await tnRow.getByLabel('Включить туннель').check()
+  await tnRow.locator('.tn-state.on').waitFor()
+  const echoed = await roundTrip(tunnelPort, 'ping через туннель')
+  if (echoed !== 'ping через туннель') fail(`через туннель пришло: ${echoed}`)
+  await shot(win, 's2-tunnels')
+  await tn.getByRole('button', { name: 'Готово' }).click()
+  await win.locator('.status .st-btn.st-on').waitFor()
+  const hasTunnel = (d) => d.tree?.[0]?.children?.[0]?.tunnels?.[0]?.listenPort === tunnelPort
+  if (!hasTunnel(await readJsonWhen(join(dataDir, 'sessions.json'), hasTunnel))) fail('туннель не сохранён в сессии')
+  await win.locator('.status .st-btn.st-on').click()
+  await tnRow.getByLabel('Выключить туннель').uncheck()
+  await tnRow.locator('.tn-state.off').waitFor()
+  let closed = false
+  await roundTrip(tunnelPort, 'x').catch(() => (closed = true))
+  if (!closed) fail('выключенный туннель всё ещё принимает соединения')
+  await tn.getByRole('button', { name: 'Готово' }).click()
+  echoServer.close()
+  log('Туннель: добавлен, включён одной кнопкой, соединение доходит до службы за сервером; сохранён в сессии; выключение закрывает порт')
+
+  // ---------- файл из Проводника — в терминал ----------
+  await typeInTerminal(win, 'cd app')
+  await waitServerLine(server, 'cd app')
+  await files.locator('.crumb.last', { hasText: 'app' }).waitFor()
+  const dropFile = join(localDir, 'dropped.txt')
+  writeFileSync(dropFile, 'брошено в терминал\n')
+  const cdp = await win.context().newCDPSession(win)
+  const termBox = await win.locator('.term-view.active').boundingBox()
+  const at = { x: Math.round(termBox.x + termBox.width / 2), y: Math.round(termBox.y + termBox.height / 2) }
+  const dragData = { items: [], files: [dropFile], dragOperationsMask: 1 }
+  await cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', ...at, data: dragData })
+  await cdp.send('Input.dispatchDragEvent', { type: 'dragOver', ...at, data: dragData })
+  const dropHint = win.locator('.term-drop', { hasText: 'Отпустите, чтобы загрузить на сервер' })
+  await dropHint.waitFor()
+  if (!(await dropHint.innerText()).includes(`${TEST_HOME}/app`)) fail(`подсказка не называет текущую папку: ${await dropHint.innerText()}`)
+  await shot(win, 't1-drop')
+  await cdp.send('Input.dispatchDragEvent', { type: 'drop', ...at, data: dragData })
+  await waitFile(server.real(`${TEST_HOME}/app/dropped.txt`), 'брошено в терминал\n')
+  await dropHint.waitFor({ state: 'detached' })
+  await row(`${TEST_HOME}/app/dropped.txt`).waitFor()
+  await cdp.detach()
+  log('Файл из Проводника брошен в терминал — загружен в текущую папку терминала и виден в дереве')
+
+  // ---------- темы, акцент, цвета терминала, полупрозрачное окно ----------
+  const settingsModal = win.locator('.modal', { hasText: 'Настройки' })
+  const cssVar = (name) => win.evaluate((n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim(), name)
+  const savedSettings = (check) => readJsonWhen(join(dataDir, 'settings.json'), check)
+  for (const [label, id] of [
+    ['Мох', 'moss'],
+    ['Сумерки', 'dusk'],
+    ['Янтарь', 'amber'],
+    ['Контраст', 'contrast'],
+    ['Песок', 'sand'],
+    ['Иней', 'frost']
+  ]) {
+    await win.keyboard.press('Control+Comma')
+    await settingsModal.waitFor()
+    await settingsModal.locator('.cards.themes .card', { hasText: label }).click()
+    await settingsModal.locator('.cards.themes .card.on', { hasText: label }).waitFor()
+    await win.getByRole('button', { name: 'Готово' }).click()
+    await settingsModal.waitFor({ state: 'detached' })
+    if ((await savedSettings((d) => d.theme === id)).theme !== id) fail(`тема «${label}» не сохранилась`)
+    await win.mouse.move(5, 5)
+    await shot(win, `u-theme-${id}`)
+  }
+  log('Новые темы: Полночь, Мох, Сумерки, Янтарь, Контраст, Песок, Иней — переключаются на лету и сохраняются')
+
   await win.keyboard.press('Control+Comma')
-  await win.locator('.modal', { hasText: 'Настройки' }).waitFor()
+  await settingsModal.waitFor()
+  await settingsModal.locator('.cards.themes .card', { hasText: 'Как в Windows' }).click()
+  await settingsModal.locator('.theme-pair').waitFor()
+  const systemDark = await win.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches)
+  await settingsModal.getByRole('radio', { name: 'Розовый' }).click()
+  await until(async () => (await cssVar('--accent')) === '#e0569b', async () => `акцент не применился: ${await cssVar('--accent')}`)
+  const schemeSelect = settingsModal.locator('.setting-line', { hasText: 'Цвета терминала' }).locator('select')
+  await schemeSelect.selectOption('amber')
+  const colors = (d) => d.theme === 'system' && d.accent === '#e0569b' && d.terminal?.scheme === 'amber'
+  if (!colors(await savedSettings(colors))) fail('«Как в Windows», акцент или цвета терминала не сохранились')
   await shot(win, '07-settings')
+  const glassSwitch = settingsModal.locator('label.switch', { hasText: 'Полупрозрачное окно' }).locator('input')
+  const glassTested = await glassSwitch.isEnabled()
+  if (glassTested) {
+    await glassSwitch.check()
+    await until(() => win.evaluate(() => document.documentElement.classList.contains('glass')), 'полупрозрачное окно не включилось')
+    if (!(await savedSettings((d) => d.glass === true)).glass) fail('полупрозрачное окно не сохранилось')
+    await glassSwitch.uncheck()
+    await until(async () => !(await win.evaluate(() => document.documentElement.classList.contains('glass'))), 'полупрозрачное окно не выключилось')
+  }
+  await win.getByRole('button', { name: 'Готово' }).click()
+  await win.mouse.move(5, 5)
+  await shot(win, 'u-system-accent')
+  log(
+    `«Как в Windows» (сейчас ${systemDark ? 'тёмная' : 'светлая'}), свой акцент, цвета терминала отдельно от окна; ` +
+      (glassTested ? 'полупрозрачное окно включается и выключается' : 'полупрозрачное окно недоступно в этой Windows')
+  )
+
+  await win.keyboard.press('Control+Comma')
+  await settingsModal.waitFor()
+  await settingsModal.getByRole('radio', { name: 'Как у темы' }).click()
+  await schemeSelect.selectOption('theme')
   await win.locator('.card', { hasText: 'Классика' }).first().click()
-  await win.locator('.card', { hasText: 'Как в MobaXterm' }).click()
+  await win.locator('.card', { hasText: 'Кнопки сверху' }).click()
   await win.getByRole('button', { name: 'Готово' }).click()
   await shot(win, '08-classic')
   await win.keyboard.press('Control+Comma')
@@ -588,16 +1073,87 @@ try {
 
   // ---------- закрытие и повторный запуск ----------
   await win.keyboard.press('Control+Shift+W')
-  await win.locator('.empty').waitFor()
+  await win.locator('.db').waitFor()
   await app.close()
   const settings = JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8'))
   if (settings.theme !== 'light' || settings.layout !== 'ide') fail(`настройки не сохранились: ${settings.theme}/${settings.layout}`)
   if (!existsSync(join(dataDir, 'window-state.json'))) fail('не сохранено положение окна')
   log('Закрытие: настройки и положение окна сохранены')
 
+  // ---------- обзор серверов ----------
+  seedDashboard()
+  const acceptedBefore = server.accepted + server2.accepted
   ;({ app, win } = await launch())
-  await win.locator('.row.sess', { hasText: 'Тестовый сервер' }).waitFor()
-  await win.locator('.row.sess', { hasText: 'Тестовый сервер' }).dblclick()
+  const card = (name) => win.locator('.db-card', { has: win.locator('.db-card-title b', { hasText: name }) })
+  const cardNames = () => win.locator('.db-card .db-card-title b').allInnerTexts()
+  const cardMenu = async (name, item) => {
+    await card(name).locator('button[title="Действия"]').click()
+    await win.locator('.ctx-item', { hasText: item }).click()
+  }
+  const addServer = async (name) => {
+    await win.locator('.db-tools button', { hasText: 'Добавить сервер' }).click()
+    await win.locator('.ctx-item', { hasText: name }).click()
+    await card(name).waitFor()
+  }
+  await win.locator('.tab.is-home.active').waitFor()
+  await win.locator('.db-welcome').waitFor()
+  const chips = (await win.locator('.db-chip').allInnerTexts()).map((t) => t.trim())
+  if (chips[0] !== 'web-01' || !chips.includes('db-main')) fail(`подсказки «что добавить» не по частоте: ${chips.join(', ')}`)
+  await win.waitForTimeout(2500)
+  if (server.accepted + server2.accepted !== acceptedBefore) fail('Termion подключился к серверам, которых нет на обзоре')
+  await shot(win, 'k0-dashboard-welcome')
+  log('Обзор по умолчанию пуст: только подсказки, ни одного фонового подключения')
+
+  await win.locator('.db-chip', { hasText: 'web-01' }).click()
+  await card('web-01').waitFor()
+  for (const name of ['db-main', 'backup', 'Тестовый сервер', 'old-vps']) await addServer(name)
+  if ((await cardNames()).join() !== 'web-01,db-main,backup,Тестовый сервер,old-vps') fail(`порядок карточек: ${await cardNames()}`)
+  for (const name of ['web-01', 'db-main', 'Тестовый сервер']) await card(name).locator('.db-dot.ok').waitFor({ timeout: 20_000 })
+  await card('backup').locator('.db-note.warn', { hasText: 'Пароль не сохранён' }).waitFor({ timeout: 15_000 })
+  await card('old-vps').locator('.db-note.err').waitFor({ timeout: 20_000 })
+  await win.locator('.db-alert', { hasText: 'db-main: диск / занят на 93 %' }).waitFor()
+  const diskNotice = await waitNotice(app, win, '«db-main»: диск заполнен на 93 %')
+  if (diskNotice === 'toast') {
+    await shot(win, 'k1-disk-notice')
+    await win.locator('.toast', { hasText: 'диск заполнен' }).click()
+    await win.locator('.toast', { hasText: 'диск заполнен' }).waitFor({ state: 'detached' })
+  }
+  if (!(await card('db-main').innerText()).includes('Debian GNU/Linux 12')) fail('в карточке нет системы сервера')
+  if (!(await card('old-vps').locator('.tc-none').count())) fail('у недоступного сервера за последний час не написано «нет данных»')
+  await win.mouse.move(5, 5)
+  await win.waitForTimeout(400)
+  await shot(win, 'k1-dashboard')
+  log(`Добавленные серверы: графики; «на связи», «нужен вход», «недоступен», диск 93 % (${diskNotice === 'toast' ? 'сообщение в окне' : 'уведомление Windows'})`)
+
+  await card('web-01').locator('.tc').first().hover({ position: { x: 70, y: 22 } })
+  await card('web-01').locator('.tc-tip', { hasText: '%' }).waitFor()
+  await shot(win, 'k2-dashboard-hover')
+  log('Подсказка на графике: значение и время под указателем')
+
+  await addServer('staging')
+  await card('staging').locator('.db-dot.ok').waitFor({ timeout: 20_000 })
+  await cardMenu('staging', 'Переместить левее')
+  await until(async () => (await cardNames()).join() === 'web-01,db-main,backup,Тестовый сервер,staging,old-vps', async () => `после перемещения: ${await cardNames()}`)
+  await win.locator('.db-tools .seg button', { hasText: '24 ч' }).click()
+  const order = [DEMO.web.id, DEMO.db.id, DEMO.backup.id]
+  const saved = (d) => d.dashboard?.range === '24h' && d.dashboard?.servers?.length === 6 && order.every((id, i) => d.dashboard.servers[i] === id)
+  if (!saved(await readJsonWhen(join(dataDir, 'settings.json'), saved))) fail('список серверов обзора или период графиков не сохранились')
+  if ((await card('old-vps').locator('.tc-line').count()) < 3) fail('за сутки у недоступного сервера не нарисована история')
+  await win.mouse.move(5, 5)
+  await shot(win, 'k3-dashboard-24h')
+  await cardMenu('staging', 'Убрать с обзора')
+  await card('staging').waitFor({ state: 'detached' })
+  log('Добавление из меню, перемещение и удаление карточки, период «24 ч» (сохранено в settings.json)')
+
+  await card('old-vps').getByRole('button', { name: 'Повторить' }).click()
+  await card('old-vps').locator('.db-note.err').waitFor({ timeout: 20_000 })
+  log('«Повторить» у недоступного сервера: новая попытка без ожидания')
+
+  await card('Тестовый сервер').getByRole('button', { name: 'Подключить' }).click()
+  await waitStatus(win, 'Подключено')
+  await win.locator('.tab.is-home').click()
+  await card('Тестовый сервер').getByRole('button', { name: 'Вкладка' }).waitFor()
+  await win.locator('.tab.is-term', { hasText: 'Тестовый сервер' }).click()
   await waitStatus(win, 'Подключено')
   await typeInTerminal(win, 'second launch')
   await waitServerLine(server, 'second launch')
@@ -613,6 +1169,42 @@ try {
   await win.locator('.files .pathbar').waitFor()
   if ((await win.locator('.files .pathbar').count()) !== 1) fail('после переключения SSH-вкладок в панели файлов несколько строк пути')
   log('Две SSH-вкладки: при переключении панель файлов показывает одну строку пути')
+
+  // ---------- макрос для нескольких мест из разных папок ----------
+  await win.locator('.macros .chip-add').click()
+  const placesModal = win.locator('.modal', { hasText: 'Новый макрос' })
+  await placesModal.waitFor()
+  await placesModal.getByLabel('Название').fill('Логи nginx')
+  await placesModal.locator('textarea').fill('tail -n 50 /var/log/nginx/error.log')
+  await placesModal.getByRole('radio', { name: 'Только в выбранных местах' }).click()
+  const spRow = (name) => placesModal.locator('.sp-row', { hasText: name })
+  const spSearch = placesModal.getByLabel('Найти папку или сессию')
+  await spRow('Продакшн').locator('input').check()
+  if (!(await spRow('Тестовый сервер').locator('input').isDisabled())) fail('сессия в отмеченной папке должна быть отмечена через папку')
+  await spSearch.fill('web')
+  if ((await placesModal.locator('.sp-row').count()) !== 1) fail('поиск в списке мест не отфильтровал сессии')
+  await spRow('web-01').locator('input').check()
+  await spSearch.fill('')
+  await spRow('db-main').locator('input').check()
+  await placesModal.locator('.sp-foot', { hasText: '3 сессии' }).waitFor()
+  await placesModal.locator('.sp-chip', { hasText: 'web-01' }).waitFor()
+  await shot(win, 'j3-macro-places')
+  await placesModal.getByRole('button', { name: 'Сохранить' }).click()
+  await placesModal.waitFor({ state: 'detached' })
+  const prodFolderId = JSON.parse(readFileSync(join(dataDir, 'sessions.json'), 'utf8')).tree.find((n) => n.type === 'folder').id
+  const placesSaved = (d) => {
+    const m = d.macros?.find((x) => x.name === 'Логи nginx')
+    return (
+      m?.scope?.type === 'some' &&
+      m.scope.folders.join() === prodFolderId &&
+      [...m.scope.sessions].sort().join() === [DEMO.web.id, DEMO.db.id].sort().join() &&
+      m.scope.local === false
+    )
+  }
+  if (!placesSaved(await readJsonWhen(join(dataDir, 'macros.json'), placesSaved))) fail('места макроса сохранены неверно')
+  await win.locator('.macros .chip', { hasText: 'Логи nginx' }).filter({ hasText: 'Продакшн +2' }).waitFor()
+  await shot(win, 'j4-macro-chip')
+  log('Макрос для нескольких мест: папка и две сессии из разных мест, поиск, «3 сессии»; кнопка видна в сессии из папки')
 
   // ---------- терминал компьютера ----------
   await win.locator('.tab-add').click()
@@ -642,14 +1234,42 @@ try {
   await win.getByRole('button', { name: 'Готово' }).click()
   await shot(win, '11-graphite')
   await win.keyboard.press('Control+Shift+W')
+  await win.keyboard.press('Control+Shift+W')
+  await win.locator('.tab.is-term').first().waitFor({ state: 'detached' })
+  await win.locator('.db').waitFor()
+  await card('web-01').locator('.db-dot.ok').waitFor({ timeout: 20_000 })
+  await card('Тестовый сервер').locator('.db-dot.ok').waitFor({ timeout: 20_000 })
+  await win.mouse.move(5, 5)
+  await shot(win, 'k4-dashboard-graphite')
+  await win.keyboard.press('Control+Comma')
+  await win.locator('.card', { hasText: 'Классика' }).first().click()
+  await win.getByRole('button', { name: 'Готово' }).click()
+  await shot(win, 'k5-dashboard-classic')
+  log('Все вкладки закрыты — снова обзор (темы «Графит» и «Классика»)')
+
+  // Сервер с обзора перестал отвечать — уведомление.
+  await server2.close()
+  await card('db-main').locator('.db-note.err').waitFor({ timeout: 30_000 })
+  const offlineNotice = await waitNotice(app, win, '«db-main» не отвечает', 30_000)
+  await win.mouse.move(5, 5)
+  await shot(win, 'k6-offline')
+  log(`Сервер с обзора перестал отвечать — ${offlineNotice === 'toast' ? 'сообщение в окне' : 'уведомление Windows'}`)
   await app.close()
   console.log('\nE2E: все проверки пройдены ✔')
 } catch (err) {
   console.error('\nE2E: ОШИБКА —', err.message)
   process.exitCode = 1
+  if (current && !current.win.isClosed()) await shot(current.win, 'zz-failure').catch(() => undefined)
 } finally {
+  // После ошибки окно может ждать ответа («закрыть с открытыми подключениями?») — не ждём его вечно.
+  if (current) {
+    const { proc } = current
+    await Promise.race([current.app.close().catch(() => undefined), new Promise((r) => setTimeout(r, 5000))])
+    if (proc.exitCode === null && proc.pid) spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore' })
+  }
   await server.close()
-  for (const dir of [dataDir, sftpRoot, localDir]) {
+  await server2.close()
+  for (const dir of [dataDir, sftpRoot, localDir, keyDir]) {
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
     } catch {

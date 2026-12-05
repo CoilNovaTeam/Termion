@@ -59,7 +59,18 @@ const PATHS = {
   external: '<path d="M9 2.8h4.2V7M13.2 2.8L7.4 8.6"/><path d="M11.4 9.6v2.6c0 .6-.5 1-1 1H3.8c-.6 0-1-.4-1-1V5.6c0-.5.4-1 1-1h2.6"/>',
   layout: '<rect x="2" y="2.6" width="12" height="10.8" rx="1.6"/><path d="M6.2 2.6v10.8"/>',
   palette: '<path d="M8 1.9a6.1 6.1 0 1 0 0 12.2c.9 0 1.3-.6 1.1-1.3-.3-.9.2-1.7 1.2-1.7h1.3c1.6 0 2.5-1.1 2.5-2.7 0-3.6-2.7-6.5-6.1-6.5z"/><circle cx="5.2" cy="7.2" r=".7" fill="currentColor"/><circle cx="7.6" cy="4.8" r=".7" fill="currentColor"/><circle cx="10.6" cy="5.9" r=".7" fill="currentColor"/>',
-  minus: '<path d="M3.2 8h9.6"/>'
+  minus: '<path d="M3.2 8h9.6"/>',
+  grid: '<rect x="2.3" y="2.3" width="4.7" height="4.7" rx="1.1"/><rect x="9" y="2.3" width="4.7" height="4.7" rx="1.1"/><rect x="2.3" y="9" width="4.7" height="4.7" rx="1.1"/><rect x="9" y="9" width="4.7" height="4.7" rx="1.1"/>',
+  pin: '<path d="M6.1 2.4h3.8l-.5 3.4 2.4 2.5H4.2l2.4-2.5z"/><path d="M8 8.3v5.3"/>',
+  tunnel: '<path d="M2 12.5V8a6 6 0 0 1 12 0v4.5"/><path d="M5 12.5V8.2a3 3 0 0 1 6 0v4.3"/><path d="M1.5 12.5h13"/>',
+  tunnelBack: '<path d="M2.5 5.5h9.5M9.5 3l2.5 2.5L9.5 8"/><path d="M13.5 10.5H4M6.5 8L4 10.5 6.5 13"/>',
+  globe: '<circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.7 1.7 2.5 3.7 2.5 6S9.7 12.3 8 14c-1.7-1.7-2.5-3.7-2.5-6S6.3 3.7 8 2z"/>',
+  columns: '<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.6"/><path d="M8 2.6v10.8"/>',
+  broadcast: '<circle cx="8" cy="8" r="1.4"/><path d="M5.2 5.2a4 4 0 0 0 0 5.6M10.8 5.2a4 4 0 0 1 0 5.6M3.3 3.3a6.6 6.6 0 0 0 0 9.4M12.7 3.3a6.6 6.6 0 0 1 0 9.4"/>',
+  bell: '<path d="M4 11.2V7.4a4 4 0 0 1 8 0v3.8l1.2 1.3H2.8z"/><path d="M6.6 13.8a1.5 1.5 0 0 0 2.8 0"/>',
+  command: '<rect x="2" y="3" width="12" height="10" rx="1.8"/><path d="M4.8 6.4L7 8.2 4.8 10M8.6 10.2h2.8"/>',
+  keyboard: '<rect x="1.5" y="4" width="13" height="8.5" rx="1.6"/><path d="M4 6.7h.01M6.3 6.7h.01M8.6 6.7h.01M10.9 6.7h.01M4.6 9h.01M11.4 9h.01M6.4 10h3.2"/>',
+  tag: '<path d="M2.4 2.4h5.3l6 6-5.3 5.3-6-6z"/><circle cx="5.4" cy="5.4" r="1"/>'
 } as const
 
 export type IconName = keyof typeof PATHS

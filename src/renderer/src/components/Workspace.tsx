@@ -1,5 +1,7 @@
-import { useEffect, useRef, type MouseEvent, type WheelEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type WheelEvent } from 'react'
+import { MARK_LABELS, markMap } from '@shared/marks'
 import { findSession } from '@shared/tree'
+import type { ServerMark } from '@shared/types'
 import { fileTone } from '../editor/languages'
 import * as editors from '../editor/registry'
 import { currentFolderId } from '../hooks/useShortcuts'
@@ -17,11 +19,14 @@ import {
   reconnect,
   showMenu
 } from '../store/actions'
-import { isTerminal, useApp, type EditorTab, type MenuEntry, type Tab, type TerminalTab } from '../store/app'
+import { getState, isTerminal, setState, useApp, type EditorTab, type MenuEntry, type Tab, type TerminalTab } from '../store/app'
 import { loadFile, reloadFile, saveEditor, toggleWordWrap } from '../store/editors'
-import { download, revealInTree } from '../store/files'
+import { dashboardShown, showDashboard } from '../store/dashboard'
+import { download, dropToTerminal, revealInTree, terminalDir } from '../store/files'
 import { openServerPanel } from '../store/monitor'
+import { closeSplit, SPLIT_MAX, splitRect, splitShown, splitWith, toggleBroadcast, unsplit } from '../store/split'
 import * as terminals from '../terminal/registry'
+import { Dashboard } from './Dashboard'
 import { Icon, Logo } from './Icon'
 import { MacrosBar } from './MacrosBar'
 import { newTabMenu, shellIcon } from './shells'
@@ -29,7 +34,7 @@ import { newTabMenu, shellIcon } from './shells'
 const dotClass = (state: TerminalTab['state']) =>
   state === 'connected' ? 'ok' : state === 'connecting' || state === 'authenticating' || state === 'idle' ? 'busy' : state === 'failed' ? 'err' : ''
 
-function TabsBar() {
+function TabsBar({ home }: { home: boolean }) {
   const tabs = useApp((s) => s.tabs)
   const activeTabId = useApp((s) => s.activeTabId)
   const barRef = useRef<HTMLDivElement>(null)
@@ -42,7 +47,29 @@ function TabsBar() {
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY
   }
 
+  const tree = useApp((s) => s.tree)
+  const marks = useMemo(() => markMap(tree), [tree])
+  const badges = useApp((s) => s.badges)
+  const split = useApp((s) => s.split)
   const ownerTitle = (tab: EditorTab) => tabs.find((t) => t.id === tab.ownerId)?.title ?? ''
+  const markOf = (tab: Tab): ServerMark | undefined => (isTerminal(tab) && !tab.local ? marks.get(tab.sessionId) : undefined)
+
+  /** «Показать рядом» и «Убрать из «рядом»» для вкладки-терминала. */
+  const splitItems = (tab: TerminalTab): MenuEntry[] => {
+    const s = getState()
+    const active = s.tabs.find((t) => t.id === s.activeTabId)
+    const shown = splitShown(s) ?? []
+    const items: MenuEntry[] = []
+    if (split?.ids.includes(tab.id)) items.push({ label: 'Убрать из терминалов рядом', icon: 'columns', onSelect: () => unsplit(tab.id) })
+    else if (isTerminal(active) && active.id !== tab.id)
+      items.push({
+        label: `Показать рядом с «${active.title}»`,
+        icon: 'columns',
+        disabled: shown.length >= SPLIT_MAX,
+        onSelect: () => splitWith(tab.id)
+      })
+    return items
+  }
   // Подпись «на каком сервере» нужна, только когда открыто несколько терминалов.
   const severalServers = tabs.filter(isTerminal).length > 1
 
@@ -60,6 +87,7 @@ function TabsBar() {
         { label: 'Перезапустить', icon: 'refresh', hint: 'Ctrl+Shift+R', onSelect: () => reconnect(tab.id) },
         { label: 'Завершить', icon: 'unplug', disabled: !live, onSelect: () => disconnectTab(tab.id) },
         { label: 'Дублировать вкладку', icon: 'duplicate', hint: 'Ctrl+Shift+D', onSelect: () => duplicateTab(tab.id) },
+        ...splitItems(tab),
         'separator',
         ...closeItems(tab)
       ])
@@ -80,6 +108,8 @@ function TabsBar() {
             openServerPanel()
           }
         },
+        { label: 'Туннели…', icon: 'tunnel', onSelect: () => openDialog({ type: 'tunnels', sessionId: tab.sessionId }) },
+        ...splitItems(tab),
         'separator',
         ...closeItems(tab)
       ])
@@ -111,6 +141,20 @@ function TabsBar() {
 
   return (
     <div className="tabs" role="tablist" ref={barRef} onWheel={onWheel}>
+      {home && (
+        <div
+          className={`tab is-home${activeTabId === null ? ' active' : ''}`}
+          role="tab"
+          aria-selected={activeTabId === null}
+          title="Обзор серверов: нагрузка и заполнение (Ctrl+Tab — по кругу с вкладками)"
+          onClick={showDashboard}
+        >
+          <span className="tab-ic">
+            <Icon name="grid" />
+          </span>
+          <span className="tab-name">Обзор</span>
+        </div>
+      )}
       {tabs.map((tab) => {
         const active = tab.id === activeTabId
         const common = {
@@ -128,14 +172,30 @@ function TabsBar() {
         }
         if (isTerminal(tab)) {
           const look = tab.local ? shellIcon(tab.local.kind) : null
-          const tip = tab.local ? `${tab.local.name} — терминал компьютера\n${tab.local.path}` : `${tab.username}@${tab.host}:${tab.port}`
+          const mark = markOf(tab)
+          const tip = tab.local
+            ? `${tab.local.name} — терминал компьютера\n${tab.local.path}`
+            : `${mark ? `${MARK_LABELS[mark]} сервер · ` : ''}${tab.username}@${tab.host}:${tab.port}`
+          const inSplit = !!split?.ids.includes(tab.id)
           return (
-            <div key={tab.id} {...common} className={`tab is-term${tab.local ? ' is-local' : ''}${active ? ' active' : ''}`} title={tip}>
+            <div
+              key={tab.id}
+              {...common}
+              data-mark={mark}
+              className={`tab is-term${tab.local ? ' is-local' : ''}${active ? ' active' : ''}${inSplit ? ' in-split' : ''}`}
+              title={tip}
+            >
               <span className={`tab-ic${look ? ` ${look.tone}` : ''}`}>
                 <Icon name={look?.icon ?? 'term'} />
                 <i className={dotClass(tab.state)} />
               </span>
               <span className="tab-name">{tab.title}</span>
+              {inSplit && (
+                <span className="tab-split" title="Показан рядом с другими терминалами">
+                  <Icon name="columns" size={12} />
+                </span>
+              )}
+              {badges[tab.id] && <span className="tab-badge" title="Здесь завершилась долгая команда" />}
               {closeButton(tab, false)}
             </div>
           )
@@ -166,15 +226,186 @@ function TabsBar() {
   )
 }
 
-function TerminalView({ tabId, active }: { tabId: string; active: boolean }) {
+/** Поиск по выводу терминала (Ctrl+Shift+F): Enter — дальше, Shift+Enter — назад, Esc — закрыть. */
+function TermSearch({ tabId }: { tabId: string }) {
+  const [text, setText] = useState('')
+  const [caseSensitive, setCase] = useState(false)
+  const [regex, setRegex] = useState(false)
+  const [result, setResult] = useState<{ index: number; count: number } | null>(null)
+  const [bad, setBad] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const query = { text, caseSensitive, regex }
+
+  useEffect(() => terminals.onSearchResults(tabId, (index, count) => setResult({ index, count })), [tabId])
+  useEffect(() => {
+    inputRef.current?.focus()
+    inputRef.current?.select()
+  }, [])
+  useEffect(() => {
+    if (!text) {
+      terminals.clearSearch(tabId)
+      setResult(null)
+      setBad(false)
+      return
+    }
+    if (regex) {
+      try {
+        new RegExp(text)
+      } catch {
+        setBad(true)
+        setResult(null)
+        return
+      }
+    }
+    setBad(false)
+    if (!terminals.find(tabId, { text, caseSensitive, regex }, false, true)) setResult({ index: -1, count: 0 })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [text, caseSensitive, regex, tabId])
+
+  const close = () => {
+    terminals.clearSearch(tabId)
+    setState({ termSearch: null })
+    terminals.focus(tabId)
+  }
+  const step = (back: boolean) => {
+    if (text && !bad) terminals.find(tabId, query, back)
+  }
+  const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      close()
+    } else if (e.key === 'Enter' || e.key === 'F3') {
+      e.preventDefault()
+      step(e.shiftKey)
+    }
+  }
+  const count = bad ? 'ошибка в выражении' : !result || !text ? '' : result.count === 0 ? 'нет' : result.index < 0 ? `${result.count}+` : `${result.index + 1} из ${result.count}`
+
+  return (
+    <div className="tsearch" onMouseDown={(e) => e.stopPropagation()}>
+      <Icon name="search" />
+      <input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={onKey} placeholder="Найти в выводе" spellCheck={false} aria-label="Найти в выводе терминала" />
+      <span className={`ts-count${bad || result?.count === 0 ? ' none' : ''}`}>{count}</span>
+      <button className={`ts-opt${caseSensitive ? ' on' : ''}`} title="Учитывать регистр" aria-pressed={caseSensitive} onClick={() => setCase(!caseSensitive)}>
+        Aa
+      </button>
+      <button className={`ts-opt mono${regex ? ' on' : ''}`} title="Регулярное выражение" aria-pressed={regex} onClick={() => setRegex(!regex)}>
+        .*
+      </button>
+      <button className="ts-btn" title="Предыдущее (Shift+Enter)" onClick={() => step(true)}>
+        <Icon name="up" size={14} />
+      </button>
+      <button className="ts-btn down" title="Следующее (Enter)" onClick={() => step(false)}>
+        <Icon name="up" size={14} />
+      </button>
+      <button className="ts-btn" title="Закрыть (Esc)" onClick={close}>
+        <Icon name="x" size={14} />
+      </button>
+    </div>
+  )
+}
+
+interface TerminalViewProps {
+  tab: TerminalTab
+  /** Видна на экране (одна или в раскладке рядом). */
+  visible: boolean
+  /** Активная вкладка (в раскладке — та, где сейчас ввод). */
+  focused: boolean
+  mark: ServerMark | undefined
+  /** Место в раскладке «рядом»; нет — на весь экран. */
+  rect?: CSSProperties
+  broadcast: boolean
+}
+
+function TerminalView({ tab, visible, focused, mark, rect, broadcast }: TerminalViewProps) {
   const ref = useRef<HTMLDivElement>(null)
+  const search = useApp((s) => s.termSearch === tab.id)
+  const [dropping, setDropping] = useState(false)
+  const tabId = tab.id
+  const inSplit = !!rect
+
   useEffect(() => {
     if (ref.current) terminals.attach(tabId, ref.current)
   }, [tabId])
   useEffect(() => {
-    if (active) terminals.activate(tabId)
-  }, [active, tabId])
-  return <div ref={ref} className={`term-view${active ? ' active' : ''}`} />
+    if (focused && visible) terminals.activate(tabId)
+  }, [focused, visible, tabId])
+
+  const canDrop = !tab.local && tab.state === 'connected'
+  const isFiles = (e: DragEvent) => e.dataTransfer.types.includes('Files')
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!isFiles(e)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = canDrop ? 'copy' : 'none'
+    if (!dropping) setDropping(true)
+  }
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false)
+  }
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!isFiles(e)) return
+    e.preventDefault()
+    setDropping(false)
+    if (canDrop) void dropToTerminal(tabId, e.dataTransfer.files)
+  }
+
+  const dir = dropping && canDrop ? terminalDir(tabId) : null
+  return (
+    <div
+      className={`term-view${visible ? ' active' : ''}${inSplit ? ' in-split' : ''}${inSplit && focused ? ' focused' : ''}${broadcast ? ' broadcast' : ''}`}
+      data-mark={mark}
+      style={rect}
+      onMouseDown={() => {
+        if (inSplit && !focused) activateTab(tabId)
+      }}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {inSplit && (
+        <div className="split-head">
+          <i className={`st-dot ${dotClass(tab.state)}`} />
+          <span className="sh-name">{tab.title}</span>
+          {mark && <span className={`mk-badge mk-${mark}`}>{MARK_LABELS[mark]}</span>}
+          {broadcast && (
+            <span className="sh-cast" title="Ввод идёт во все терминалы рядом">
+              <Icon name="broadcast" size={13} />
+            </span>
+          )}
+          <button className="sh-x" title="Убрать из терминалов рядом" onClick={() => unsplit(tabId)}>
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
+      <div className="term-slot" ref={ref} />
+      {search && <TermSearch tabId={tabId} />}
+      {mark && <div className="term-frame" />}
+      {dropping && (
+        <div className={`term-drop${canDrop ? '' : ' off'}`}>
+          <Icon name={canDrop ? 'upload' : 'warn'} size={22} />
+          <b>{canDrop ? 'Отпустите, чтобы загрузить на сервер' : tab.local ? 'Файлы загружаются только на сервер' : 'Нет подключения к серверу'}</b>
+          {canDrop && <span className="mono">{dir ?? 'в домашнюю папку'}</span>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Полоса над терминалами рядом: сколько их, ввод во все, разъединить. */
+function SplitBar({ count, broadcast }: { count: number; broadcast: boolean }) {
+  return (
+    <div className={`split-bar${broadcast ? ' casting' : ''}`}>
+      <Icon name="columns" />
+      <span>Терминалы рядом · {count}</span>
+      <button className={`btn xs${broadcast ? ' cast-on' : ''}`} aria-pressed={broadcast} onClick={toggleBroadcast} title="Всё, что вы набираете, уходит во все терминалы рядом">
+        <Icon name="broadcast" />
+        {broadcast ? 'Ввод во все: включён' : 'Ввод во все'}
+      </button>
+      <button className="btn xs" onClick={closeSplit} title="Каждый терминал снова на весь экран">
+        Разъединить
+      </button>
+    </div>
+  )
 }
 
 function EditorView({ tab, active }: { tab: EditorTab; active: boolean }) {
@@ -304,18 +535,34 @@ function EmptyState() {
 export function Workspace() {
   const tabs = useApp((s) => s.tabs)
   const activeTabId = useApp((s) => s.activeTabId)
+  // Вкладка «Обзор» есть, когда обзор включён и есть хотя бы одна сессия.
+  const home = useApp((s) => s.settings.dashboard.enabled && s.tree.length > 0)
+  const dashboard = useApp(dashboardShown)
+  const tree = useApp((s) => s.tree)
+  const marks = useMemo(() => markMap(tree), [tree])
+  const shown = useApp((s) => splitShown(s))
+  const broadcast = useApp((s) => !!s.split?.broadcast)
   return (
     <main className="workspace">
-      {tabs.length > 0 && <TabsBar />}
-      <div className="pane">
-        {tabs.map((tab) =>
-          isTerminal(tab) ? (
-            <TerminalView key={tab.id} tabId={tab.id} active={tab.id === activeTabId} />
-          ) : (
-            <EditorView key={tab.id} tab={tab} active={tab.id === activeTabId} />
+      {(tabs.length > 0 || home) && <TabsBar home={home} />}
+      {shown && <SplitBar count={shown.length} broadcast={broadcast} />}
+      <div className={`pane${shown ? ' split' : ''}`}>
+        {tabs.map((tab) => {
+          if (!isTerminal(tab)) return <EditorView key={tab.id} tab={tab} active={tab.id === activeTabId} />
+          const at = shown ? shown.indexOf(tab.id) : -1
+          return (
+            <TerminalView
+              key={tab.id}
+              tab={tab}
+              visible={at >= 0 || tab.id === activeTabId}
+              focused={tab.id === activeTabId}
+              mark={tab.local ? undefined : marks.get(tab.sessionId)}
+              rect={shown && at >= 0 ? splitRect(at, shown.length) : undefined}
+              broadcast={!!shown && at >= 0 && broadcast}
+            />
           )
-        )}
-        {!tabs.length && <EmptyState />}
+        })}
+        {activeTabId === null && (dashboard ? <Dashboard /> : <EmptyState />)}
       </div>
       <MacrosBar />
     </main>

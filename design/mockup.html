@@ -1825,7 +1825,7 @@ function buildChrome() {
     <div class="mock" title="Переключатель вариантов макета — в программе его не будет">
       <span class="mock-label">Макет</span>
       <div class="seg">${[['graphite', 'Графит'], ['classic', 'Классика'], ['light', 'Светлая']].map(([v, l]) => `<button data-act="theme" data-v="${v}">${l}</button>`).join('')}</div>
-      <div class="seg">${[['stacked', 'Слева стопкой'], ['classic', 'Как в MobaXterm'], ['ide', 'Файлы справа']].map(([v, l]) => `<button data-act="layout" data-v="${v}">${l}</button>`).join('')}</div>
+      <div class="seg">${[['stacked', 'Слева стопкой'], ['classic', 'Кнопки сверху'], ['ide', 'Файлы справа']].map(([v, l]) => `<button data-act="layout" data-v="${v}">${l}</button>`).join('')}</div>
     </div>
     <div class="winctl"><button data-act="toast" data-msg="Свернуть окно" title="Свернуть">${ic('min')}</button><button data-act="toast" data-msg="Развернуть окно" title="Развернуть">${ic('max')}</button><button class="close" data-act="toast" data-msg="Закрыть Termion" title="Закрыть">${ic('x')}</button></div>`;
   $('#toolbar').innerHTML = `

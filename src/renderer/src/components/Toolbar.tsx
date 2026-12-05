@@ -1,4 +1,4 @@
-// Панель крупных кнопок и полоса слева — только для раскладки «Как в MobaXterm».
+// Панель крупных кнопок и полоса слева — только для раскладки «Кнопки сверху».
 
 import { findSession } from '@shared/tree'
 import { currentFolderId } from '../hooks/useShortcuts'

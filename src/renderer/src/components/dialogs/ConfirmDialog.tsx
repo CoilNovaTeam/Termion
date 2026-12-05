@@ -6,8 +6,12 @@ import { Modal } from './Modal'
 
 type Props = Extract<DialogState, { type: 'confirm' }>
 
-export function ConfirmDialog({ title, message, confirmLabel, danger, onConfirm }: Props) {
+export function ConfirmDialog({ title, message, confirmLabel, danger, icon, preview, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false)
+  const cancel = () => {
+    closeDialog()
+    onCancel?.()
+  }
   const confirm = async () => {
     setBusy(true)
     try {
@@ -21,13 +25,13 @@ export function ConfirmDialog({ title, message, confirmLabel, danger, onConfirm 
   return (
     <Modal
       title={title}
-      icon={danger ? 'trash' : 'info'}
+      icon={icon ?? (danger ? 'trash' : 'info')}
       tone={danger ? 'danger' : 'default'}
-      width={440}
-      onCancel={closeDialog}
+      width={preview ? 520 : 440}
+      onCancel={cancel}
       footer={
         <>
-          <button className="btn" onClick={closeDialog}>
+          <button className="btn" onClick={cancel}>
             Отмена
           </button>
           <button className={`btn ${danger ? 'danger' : 'primary'}`} disabled={busy} onClick={confirm} data-autofocus>
@@ -37,6 +41,7 @@ export function ConfirmDialog({ title, message, confirmLabel, danger, onConfirm 
       }
     >
       <p className="mtext">{message}</p>
+      {preview && <pre className="confirm-preview mono">{preview}</pre>}
     </Modal>
   )
 }

@@ -9,6 +9,7 @@ import { api, errorText } from '../api'
 import * as terminals from '../terminal/registry'
 import { activateTab, confirmAction, terminalTab, toast } from './actions'
 import { getState, isEditor, isTerminal, setState, type AppState, type TerminalTab } from './app'
+import { confirmMacro } from './safety'
 
 // ---------- хранение ----------
 
@@ -129,7 +130,11 @@ export async function runMacro(macroId: string, tabId?: string, quiet = false): 
     return
   }
   const connId = tab.connId
+  // На боевом сервере ручной запуск — только после подтверждения (запуск после входа настроен заранее).
   if (!quiet) {
+    if (!(await confirmMacro(tab.id, macro.name, macro.commands))) return
+    const cur = terminalTab(tab.id)
+    if (cur?.connId !== connId || cur.state !== 'connected' || runs.has(tab.id)) return
     if (getState().activeTabId !== tab.id) activateTab(tab.id)
     else terminals.focus(tab.id)
   }

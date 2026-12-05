@@ -28,11 +28,24 @@ const api: TermionApi = {
           (proceed) => ipcRenderer.send(IPC.appCloseReady, proceed),
           () => ipcRenderer.send(IPC.appCloseReady, true)
         )
-      })
+      }),
+    notify: (n) => ipcRenderer.send(IPC.appNotify, n),
+    onNotifyClick: (cb) => subscribe<string>(IPC.evNotifyClick, cb)
   },
   sessions: {
     load: () => ipcRenderer.invoke(IPC.sessionsLoad),
     save: (tree) => ipcRenderer.invoke(IPC.sessionsSave, tree)
+  },
+  monitor: {
+    watch: (ids, visible) => ipcRenderer.send(IPC.monitorWatch, ids, visible),
+    snapshot: (ids) => ipcRenderer.invoke(IPC.monitorSnapshot, ids),
+    retry: (id) => ipcRenderer.send(IPC.monitorRetry, id),
+    onUpdate: (cb) => subscribe(IPC.evMonitor, cb)
+  },
+  usage: {
+    load: () => ipcRenderer.invoke(IPC.usageLoad),
+    addFile: (sessionId, path) => ipcRenderer.send(IPC.usageAddFile, sessionId, path),
+    moveFiles: (sessionId, from, to) => ipcRenderer.send(IPC.usageMoveFiles, sessionId, from, to)
   },
   macros: {
     load: () => ipcRenderer.invoke(IPC.macrosLoad),
@@ -66,6 +79,10 @@ const api: TermionApi = {
     reset: () => ipcRenderer.invoke(IPC.sshReset),
     stats: (connId, mode) => ipcRenderer.invoke(IPC.sshStats, connId, mode),
     respond: (promptId, response) => ipcRenderer.send(IPC.sshPromptResponse, promptId, response),
+    tunnelStart: (connId, tunnelId) => ipcRenderer.invoke(IPC.sshTunnelStart, connId, tunnelId),
+    tunnelStop: (connId, tunnelId) => ipcRenderer.send(IPC.sshTunnelStop, connId, tunnelId),
+    tunnels: (connId) => ipcRenderer.invoke(IPC.sshTunnels, connId),
+    onTunnel: (cb) => subscribe(IPC.evSshTunnel, cb),
     onData: (cb) => subscribe(IPC.evSshData, cb),
     onState: (cb) => subscribe(IPC.evSshState, cb),
     onNotice: (cb) => subscribe(IPC.evSshNotice, cb),

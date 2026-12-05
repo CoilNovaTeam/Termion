@@ -2,7 +2,7 @@
 // Щелчок — напечатать команды в терминал, правый щелчок — изменить, перетаскивание — порядок.
 
 import { useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
-import { scopeMissing } from '@shared/macro'
+import { scopeMissing, scopeTargets } from '@shared/macro'
 import { findSession, locate } from '@shared/tree'
 import type { Macro, TreeNode } from '@shared/types'
 import { openDialog, showMenu } from '../store/actions'
@@ -12,15 +12,20 @@ import { Icon, type IconName } from './Icon'
 
 const MACRO_DRAG = 'application/x-termion-macro'
 
-/** Подпись области макроса: значок и название папки или сессии. */
+/** Подпись области макроса: значок и первое место, «+N», если мест несколько. */
 export function scopeLabel(macro: Macro, tree: readonly TreeNode[]): { icon: IconName; text: string; missing?: boolean } | null {
   const { scope } = macro
   if (scope.type === 'all') return null
-  if (scope.type === 'local') return { icon: 'term', text: 'компьютер' }
-  if (scopeMissing(macro, tree)) return { icon: 'warn', text: scope.type === 'folder' ? 'папка удалена' : 'сессия удалена', missing: true }
-  if (scope.type === 'session') return { icon: 'server', text: findSession(tree, scope.id)?.name ?? '?' }
-  const found = locate(tree, scope.id)
-  return { icon: 'folder', text: found?.node.name ?? '?' }
+  if (scopeMissing(macro, tree)) return { icon: 'warn', text: 'места удалены', missing: true }
+  const live = scopeTargets(macro, tree)
+  const places: { icon: IconName; text: string }[] = [
+    ...live.folders.map((id) => ({ icon: 'folder' as const, text: locate(tree, id)?.node.name ?? '?' })),
+    ...live.sessions.map((id) => ({ icon: 'server' as const, text: findSession(tree, id)?.name ?? '?' })),
+    ...(scope.local ? [{ icon: 'term' as const, text: 'компьютер' }] : [])
+  ]
+  if (!places.length) return null
+  const more = places.length > 1 ? ` +${places.length - 1}` : ''
+  return { icon: places[0].icon, text: `${places[0].text}${more}` }
 }
 
 function macroTooltip(macro: Macro): string {
@@ -33,7 +38,8 @@ function macroTooltip(macro: Macro): string {
 }
 
 export function MacrosBar() {
-  const show = useApp((s) => s.settings.macros.showBar)
+  // На обзоре серверов (нет активной вкладки) выполнять макросы негде — полосу не показываем.
+  const show = useApp((s) => s.settings.macros.showBar && s.activeTabId !== null)
   const macros = useApp((s) => s.macros)
   const tree = useApp((s) => s.tree)
   const target = useApp((s) => macroTarget(s))

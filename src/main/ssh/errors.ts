@@ -3,7 +3,7 @@
 export class ConnectError extends Error {
   constructor(
     message: string,
-    readonly kind: 'connect-timeout' | 'handshake-timeout' | 'cancelled' | 'hostkey-rejected' | 'no-methods'
+    readonly kind: 'connect-timeout' | 'handshake-timeout' | 'cancelled' | 'hostkey-rejected' | 'no-methods' | 'needs-input'
   ) {
     super(message)
     this.name = 'ConnectError'

@@ -84,7 +84,7 @@ function extensions(entry: Entry, readOnly: boolean): Extension[] {
     highlightSelectionMatches(),
     search({ top: true }),
     keymap.of([
-      // Свои сочетания — первыми: Ctrl+G и Ctrl+H как в VS Code и Notepad++.
+      // Свои сочетания — первыми: Ctrl+G (перейти к строке) и Ctrl+H (замена), привычные по другим редакторам.
       { key: 'Mod-g', run: gotoLineCommand, preventDefault: true },
       { key: 'Mod-h', run: openSearchPanel, preventDefault: true },
       ...closeBracketsKeymap,

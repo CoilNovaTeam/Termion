@@ -111,6 +111,8 @@ export class SshSession {
 
   private cols: number
   private rows: number
+  /** false — только вход, без оболочки (фоновое подключение для обзора серверов). */
+  private readonly withShell: boolean
 
   // вывод и flow control
   private pending: Buffer[] = []
@@ -139,11 +141,12 @@ export class SshSession {
     readonly connId: string,
     private readonly session: SessionNode,
     private readonly deps: SshDeps,
-    size: { cols: number; rows: number }
+    size: { cols: number; rows: number; shell?: boolean }
   ) {
     this.t = { ...DEFAULT_TIMEOUTS, ...deps.timeouts }
     this.cols = size.cols
     this.rows = size.rows
+    this.withShell = size.shell !== false
   }
 
   get currentState(): ConnState {
@@ -517,6 +520,10 @@ export class SshSession {
     this.notice('success', `Вход выполнен: ${describeStep(step, this.deps.homeDir)}`)
     const client = this.client
     if (!client) return
+    if (!this.withShell) {
+      this.setState('connected')
+      return
+    }
     client.shell({ term: 'xterm-256color', cols: this.cols, rows: this.rows, width: 0, height: 0 }, (err, stream) => {
       if (err) {
         this.fail(err)

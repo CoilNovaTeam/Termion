@@ -21,15 +21,17 @@ export function hotkeyOf(e: KeyLike): string | null {
   return [e.ctrlKey ? 'Ctrl' : '', e.altKey ? 'Alt' : '', e.shiftKey ? 'Shift' : '', key].filter(Boolean).join('+')
 }
 
-/** Сочетания, которые уже заняты в Termion или нужны терминалу и редактору. */
-const RESERVED = new Set([
+/** Сочетания, которые уже заняты в Termion или нужны терминалу и редактору. Все они есть в справке (shortcuts.ts). */
+export const RESERVED = new Set([
   'Ctrl+Shift+N',
   'Ctrl+Shift+W',
   'Ctrl+Shift+D',
   'Ctrl+Shift+R',
   'Ctrl+Shift+T',
   'Ctrl+Shift+C',
-  'Ctrl+Shift+V'
+  'Ctrl+Shift+V',
+  'Ctrl+Shift+F',
+  'Ctrl+Shift+P'
 ])
 
 const HOTKEY_RE = /^(Ctrl\+)?(Alt\+)?(Shift\+)?([A-Z0-9]|F([1-9]|1[0-2]))$/

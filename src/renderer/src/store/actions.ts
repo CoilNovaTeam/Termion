@@ -1,7 +1,7 @@
 // Действия интерфейса: дерево сессий, вкладки, подключения, настройки, окна и уведомления.
 // Файлы на сервере — в files.ts, редактор — в editors.ts.
 
-import type { AuthMethod, LocalShell, PromptResponse, SessionNode, Settings, TreeNode } from '@shared/types'
+import type { AuthMethod, LocalShell, PromptResponse, ServerMark, SessionNode, Settings, TreeNode } from '@shared/types'
 import { countSessions, findSession, insertNode, locate, moveNode, newId, removeNode, setAllExpanded, updateNode } from '@shared/tree'
 import type { CloseInfo } from '@shared/api'
 import { api, errorText } from '../api'
@@ -10,16 +10,22 @@ import * as terminals from '../terminal/registry'
 import { getState, isEditor, isLocal, isTerminal, setState, type DialogState, type MenuEntry, type Tab, type TerminalTab, type Toast } from './app'
 import { onEditorCursor, onEditorDirty, saveEditor } from './editors'
 import { dropFilesView, onCwd, onTerminalConnected, onTransfer } from './files'
+import { dashboardShown, refreshUsage, showDashboard, startDashboard } from './dashboard'
+import { applyAppearance, onSystemThemeChange } from '../appearance'
 import { autorun } from './macros'
+import { clearBadge, onCommandDone, startNotifications } from './notify'
+import { confirmPaste } from './safety'
+import { broadcastTargets, watchSplit } from './split'
+import { startTunnels } from './tunnels'
 import { forgetServer, startMonitor } from './monitor'
 
 // ---------- уведомления, меню, окна ----------
 
 let toastSeq = 0
 
-export function toast(text: string, kind: Toast['kind'] = 'info', ms = 3200): void {
+export function toast(text: string, kind: Toast['kind'] = 'info', ms = 3200, action?: Toast['action']): void {
   const id = ++toastSeq
-  setState((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, kind }] }))
+  setState((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, kind, action }] }))
   setTimeout(() => dismissToast(id), ms)
 }
 
@@ -75,7 +81,7 @@ let settingsTimer: ReturnType<typeof setTimeout> | undefined
 export function updateSettings(fn: (s: Settings) => Settings): void {
   const next = fn(getState().settings)
   setState({ settings: next })
-  document.documentElement.dataset.theme = next.theme
+  applyAppearance(next, !!getState().info?.glassSupported)
   terminals.applySettings(next)
   editors.applySettings(next)
   clearTimeout(settingsTimer)
@@ -119,7 +125,7 @@ export function persistTree(): Promise<void> {
 }
 
 /** now — сохранить сразу (структурные изменения), later — через полсекунды (раскрытие папок). */
-async function setTree(next: TreeNode[], mode: 'now' | 'later' = 'now'): Promise<void> {
+export async function setTree(next: TreeNode[], mode: 'now' | 'later' = 'now'): Promise<void> {
   const previous = getState().tree
   setState({ tree: next })
   if (mode === 'later') {
@@ -152,6 +158,8 @@ export interface SessionInput {
   keyPath: string
   /** Макрос после входа (id) или пусто. */
   onConnect: string
+  /** Метка; не задана — как у папки. */
+  mark?: ServerMark | 'none'
 }
 
 export type PasswordChange = { kind: 'keep' } | { kind: 'set'; value: string } | { kind: 'clear' }
@@ -172,13 +180,14 @@ export async function saveSession(
     next = updateNode(tree, editId, (n) => {
       const updated: SessionNode = { ...(n as SessionNode), ...input }
       if (!input.onConnect) delete updated.onConnect
+      if (!input.mark) delete updated.mark
       return updated
     })
     if ((found.parent?.id ?? null) !== parentId) next = moveNode(next, editId, parentId)
   } else {
     id = newId()
-    const { onConnect, ...fields } = input
-    next = insertNode(tree, { type: 'session', id, ...fields, ...(onConnect ? { onConnect } : {}) }, parentId)
+    const { onConnect, mark, ...fields } = input
+    next = insertNode(tree, { type: 'session', id, ...fields, ...(onConnect ? { onConnect } : {}), ...(mark ? { mark } : {}) }, parentId)
   }
   if (parentId) next = updateNode(next, parentId, (n) => (n.type === 'folder' ? { ...n, expanded: true } : n))
   const oldName = editId ? findSession(tree, editId)?.name : undefined
@@ -199,14 +208,22 @@ export async function saveSession(
   return id
 }
 
-export async function saveFolder(editId: string | null, parentId: string | null, name: string): Promise<string> {
+export async function saveFolder(editId: string | null, parentId: string | null, name: string, mark: ServerMark | null): Promise<string> {
   const tree = getState().tree
   if (editId) {
-    await setTree(updateNode(tree, editId, (n) => ({ ...n, name })))
+    await setTree(
+      updateNode(tree, editId, (n) => {
+        if (n.type !== 'folder') return n
+        const updated = { ...n, name }
+        if (mark) updated.mark = mark
+        else delete updated.mark
+        return updated
+      })
+    )
     return editId
   }
   const id = newId()
-  let next = insertNode(tree, { type: 'folder', id, name, expanded: true, children: [] }, parentId)
+  let next = insertNode(tree, { type: 'folder', id, name, expanded: true, children: [], ...(mark ? { mark } : {}) }, parentId)
   if (parentId) next = updateNode(next, parentId, (n) => (n.type === 'folder' ? { ...n, expanded: true } : n))
   await setTree(next)
   setState({ selectedId: id })
@@ -301,10 +318,10 @@ export function addTab(tab: Tab): void {
   })
 }
 
-/** Открывает новую вкладку для сессии (как двойной клик в MobaXterm). */
-export function openSession(sessionId: string): void {
+/** Открывает новую вкладку для сессии (двойной щелчок по сессии в списке). */
+export function openSession(sessionId: string): string | null {
   const s = findSession(getState().tree, sessionId)
-  if (!s) return
+  if (!s) return null
   const tabs = getState().tabs
   const same = tabs.filter((t) => isTerminal(t) && t.sessionId === sessionId).length
   const tab: TerminalTab = {
@@ -325,6 +342,7 @@ export function openSession(sessionId: string): void {
     local: null
   }
   setState({ tabs: [...tabs, tab], activeTabId: tab.id, selectedId: sessionId, menu: null })
+  return tab.id
 }
 
 /** Оболочка по умолчанию: из настроек, иначе первая найденная (PowerShell). */
@@ -500,7 +518,8 @@ export function closeTabsNow(ids: string[]): void {
   const index = tabs.findIndex((t) => t.id === activeTabId)
   const rest = tabs.filter((t) => !closing.has(t.id))
   let nextActive = activeTabId && !closing.has(activeTabId) ? activeTabId : null
-  if (!nextActive && rest.length) {
+  // На экране был обзор (activeTabId = null) — он и остаётся.
+  if (!nextActive && activeTabId && rest.length) {
     // ближайшая уцелевшая вкладка справа, иначе слева
     const after = tabs.slice(index + 1).find((t) => !closing.has(t.id))
     const before = [...tabs.slice(0, Math.max(0, index))].reverse().find((t) => !closing.has(t.id))
@@ -526,16 +545,20 @@ export function activateTab(tabId: string): void {
   if (!tab) return
   const sessionId = isTerminal(tab) ? tab.sessionId : terminalTab(tab.ownerId)?.sessionId // у терминала компьютера — пусто
   setState({ activeTabId: tabId, ...(sessionId ? { selectedId: sessionId } : {}) })
+  clearBadge(tabId)
   if (isTerminal(tab)) terminals.activate(tabId)
   else editors.focus(tabId)
 }
 
 export function cycleTab(direction: 1 | -1): void {
   const { tabs, activeTabId } = getState()
-  if (tabs.length < 2) return
-  const index = tabs.findIndex((t) => t.id === activeTabId)
-  const next = tabs[(index + direction + tabs.length) % tabs.length]
-  activateTab(next.id)
+  // Обзор серверов — первая «вкладка» в круге (null).
+  const order: Array<string | null> = dashboardShown({ ...getState(), activeTabId: null }) ? [null, ...tabs.map((t) => t.id)] : tabs.map((t) => t.id)
+  if (order.length < 2) return
+  const index = order.indexOf(activeTabId)
+  const next = order[(index + direction + order.length) % order.length]
+  if (next === null) showDashboard()
+  else activateTab(next)
 }
 
 export function duplicateTab(tabId: string): void {
@@ -613,7 +636,11 @@ export async function init(): Promise<void> {
       if (!terminalTab(tabId)?.local) onCwd(tabId, hint)
     },
     reconnectLabel: (tabId) => (terminalTab(tabId)?.local ? 'Перезапустить' : 'Переподключиться'),
-    showMenu
+    showMenu,
+    confirmPaste,
+    broadcastTargets,
+    onCommandDone,
+    openSearch: (tabId) => setState({ termSearch: tabId })
   })
   editors.configure({
     settings: () => getState().settings,
@@ -629,6 +656,7 @@ export async function init(): Promise<void> {
     if (state === 'connected' && !tab.local) {
       void onTerminalConnected(tab.id)
       autorun(tab)
+      refreshUsage()
     }
     if (state === 'closed' || state === 'failed') {
       terminals.setDisconnected(tab.id, true, restartHint(tab))
@@ -648,18 +676,28 @@ export async function init(): Promise<void> {
   api.sftp.onTransfer(onTransfer)
   api.app.onBeforeClose(beforeClose)
   startMonitor()
+  startNotifications()
+  startTunnels()
+  watchSplit()
 
   // Окно могли перезагрузить — старые подключения этого окна больше не нужны.
   await api.ssh.reset().catch(() => undefined)
-  const [info, settings, tree, shells, macros] = await Promise.all([
+  const [info, settings, tree, shells, macros, usage] = await Promise.all([
     api.app.info(),
     api.settings.load(),
     api.sessions.load(),
     api.local.shells().catch(() => []),
-    api.macros.load().catch(() => [])
+    api.macros.load().catch(() => []),
+    api.usage.load().catch(() => ({ visits: {}, files: [] }))
   ])
   savedTree = tree
-  document.documentElement.dataset.theme = settings.theme
-  setState({ ready: true, info, settings, tree, shells, macros })
+  applyAppearance(settings, info.glassSupported)
+  onSystemThemeChange(() => {
+    const s = getState().settings
+    applyAppearance(s, !!getState().info?.glassSupported)
+    terminals.applySettings(s)
+  })
+  setState({ ready: true, info, settings, tree, shells, macros, usage: usage.visits, recentFiles: usage.files })
+  startDashboard()
   for (const text of info.startupNotices) toast(text, 'error', 15000)
 }

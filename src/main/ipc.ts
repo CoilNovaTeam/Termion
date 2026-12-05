@@ -7,6 +7,7 @@ import {
   clipboard,
   dialog,
   ipcMain,
+  Notification,
   shell,
   type IpcMainEvent,
   type IpcMainInvokeEvent
@@ -26,6 +27,9 @@ import type { SessionsStore } from './store/sessions'
 import type { SettingsStore } from './store/settings'
 import { listShells } from './local/shells'
 import type { DragOutService } from './ssh/dragOut'
+import type { MonitorHistory } from './monitor/history'
+import type { MonitorHub } from './monitor/hub'
+import type { UsageStore } from './store/usage'
 
 export interface IpcContext {
   isTrusted(sender: Electron.WebContents): boolean
@@ -41,6 +45,15 @@ export interface IpcContext {
   onCloseAck(sender: Electron.WebContents): void
   onCloseReady(sender: Electron.WebContents, proceed: boolean): void
   dragOut: DragOutService
+  monitor: MonitorHub
+  history: MonitorHistory
+  usage: UsageStore
+}
+
+/** Список id сессий из окна: только корректные, без повторов и не больше разумного. */
+function sessionIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) throw new Error('Некорректный список серверов.')
+  return [...new Set(raw.filter(isValidId))].slice(0, LIMITS.dashboardServers)
 }
 
 const MAX_CLIPBOARD = 16 * 1024 * 1024
@@ -133,6 +146,29 @@ export function registerIpc(ctx: IpcContext): void {
   handle(IPC.showInFolder, (_e, path) => {
     if (typeof path === 'string' && isAbsolute(path) && existsSync(path)) shell.showItemInFolder(path)
   })
+  // Уведомления держим до щелчка или закрытия: иначе сборщик мусора уберёт обработчик щелчка.
+  const notices = new Set<Notification>()
+  on(IPC.appNotify, (e, raw) => {
+    const n = asRecord(raw)
+    if (!isValidId(n.id) || typeof n.title !== 'string' || typeof n.body !== 'string' || !Notification.isSupported()) return
+    const sender = e.sender
+    const note = new Notification({ title: n.title.slice(0, 120), body: n.body.slice(0, 400) })
+    const id = n.id
+    notices.add(note)
+    note.on('click', () => {
+      notices.delete(note)
+      const win = BrowserWindow.fromWebContents(sender)
+      if (win && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore()
+        win.show()
+        win.focus()
+      }
+      if (!sender.isDestroyed()) sender.send(IPC.evNotifyClick, id)
+    })
+    note.on('close', () => notices.delete(note))
+    note.show()
+    if (notices.size > 20) notices.delete(notices.values().next().value as Notification)
+  })
   on(IPC.appCloseAck, (e) => ctx.onCloseAck(e.sender))
   on(IPC.appCloseReady, (e, proceed) => ctx.onCloseReady(e.sender, proceed !== false))
 
@@ -181,7 +217,7 @@ export function registerIpc(ctx: IpcContext): void {
       properties: ['openFile', 'showHiddenFiles', 'dontAddToRecent'],
       filters: [
         { name: 'Все файлы', extensions: ['*'] },
-        { name: 'Ключи PuTTY', extensions: ['ppk'] }
+        { name: 'Ключи .ppk', extensions: ['ppk'] }
       ]
     }
     const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
@@ -217,6 +253,32 @@ export function registerIpc(ctx: IpcContext): void {
     return ctx.manager.stats(e.sender.id, connId, mode)
   })
   on(IPC.sshPromptResponse, (e, promptId, response) => ctx.manager.respond(e.sender.id, promptId, response))
+  // Туннели: окно называет только id туннеля, само описание (порты, адреса) берётся из sessions.json.
+  handle(IPC.sshTunnelStart, (e, connId, tunnelId) => ctx.manager.tunnelStart(e.sender.id, connId, tunnelId))
+  on(IPC.sshTunnelStop, (e, connId, tunnelId) => ctx.manager.tunnelStop(e.sender.id, connId, tunnelId))
+  handle(IPC.sshTunnels, (e, connId) => ctx.manager.tunnels(e.sender.id, connId))
+
+  // ---------- обзор серверов ----------
+  // Окно передаёт только id сохранённых сессий: адреса и способы входа берутся из sessions.json.
+  on(IPC.monitorWatch, (_e, ids, visible) => ctx.monitor.watch(sessionIdList(ids), visible === true))
+  handle(IPC.monitorSnapshot, (_e, raw) => {
+    const ids = sessionIdList(raw)
+    return { servers: ctx.monitor.servers(ids), history: ctx.history.get(ids) }
+  })
+  on(IPC.monitorRetry, (_e, id) => {
+    if (isValidId(id)) ctx.monitor.retry(id)
+  })
+  handle(IPC.usageLoad, () => ctx.usage.snapshot())
+  on(IPC.usageAddFile, (_e, sessionId, path) => {
+    const p = normalizeRemotePath(path)
+    if (isValidId(sessionId) && p && ctx.sessions.find(sessionId)) void ctx.usage.addFile(sessionId, p).catch((err) => log.warn('usage', err))
+  })
+  on(IPC.usageMoveFiles, (_e, sessionId, from, to) => {
+    const src = normalizeRemotePath(from)
+    const dst = to === null ? null : normalizeRemotePath(to)
+    if (!isValidId(sessionId) || !src || (to !== null && !dst)) return
+    void ctx.usage.moveFiles(sessionId, src, dst).catch((err) => log.warn('usage', err))
+  })
 
   // ---------- файлы на сервере ----------
   handle(IPC.sftpCall, async (e, op, rawArgs) => {

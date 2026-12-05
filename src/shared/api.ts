@@ -5,6 +5,9 @@ import type {
   LocalOpenRequest,
   LocalShell,
   Macro,
+  MonitorSnapshot,
+  MonitorUpdate,
+  NotifyRequest,
   PromptRequest,
   PromptResponse,
   ReadTextResult,
@@ -18,10 +21,13 @@ import type {
   SshNoticeEvent,
   ServerStats,
   SshStateEvent,
+  SshTunnelEvent,
   StatsMode,
   TransferJob,
   TreeNode,
-  UploadSource
+  TunnelStatus,
+  UploadSource,
+  UsageSnapshot
 } from './types'
 
 export type Unsubscribe = () => void
@@ -52,6 +58,10 @@ export interface TermionApi {
      * своё окно (несохранённые файлы, активные подключения) и вернуть false, чтобы отменить закрытие.
      */
     onBeforeClose(cb: (info: CloseInfo) => Promise<boolean>): Unsubscribe
+    /** Уведомление Windows (когда окно не на переднем плане). */
+    notify(n: NotifyRequest): void
+    /** По уведомлению щёлкнули: окно уже вышло вперёд, приходит id уведомления. */
+    onNotifyClick(cb: (id: string) => void): Unsubscribe
   }
   sessions: {
     load(): Promise<TreeNode[]>
@@ -94,12 +104,36 @@ export interface TermionApi {
     /** Сведения о сервере: нагрузка, память, диски, сеть (только чтение). */
     stats(connId: string, mode: StatsMode): Promise<ServerStats>
     respond(promptId: string, response: PromptResponse): void
+    /** Включить туннель сессии (описание берётся из sessions.json по id). */
+    tunnelStart(connId: string, tunnelId: string): Promise<void>
+    tunnelStop(connId: string, tunnelId: string): void
+    /** Состояние туннелей подключения (выключенные не перечисляются). */
+    tunnels(connId: string): Promise<TunnelStatus[]>
+    onTunnel(cb: (e: SshTunnelEvent) => void): Unsubscribe
     onData(cb: (e: SshDataEvent) => void): Unsubscribe
     onState(cb: (e: SshStateEvent) => void): Unsubscribe
     onNotice(cb: (e: SshNoticeEvent) => void): Unsubscribe
     onInfo(cb: (e: SshInfoEvent) => void): Unsubscribe
     onPrompt(cb: (e: PromptRequest) => void): Unsubscribe
     onPromptCancel(cb: (promptId: string) => void): Unsubscribe
+  }
+  /** Обзор серверов на стартовом экране. */
+  monitor: {
+    /** Какие серверы на обзоре и виден ли он (тогда опрос чаще). Пустой список — ничего не опрашивать. */
+    watch(sessionIds: string[], visible: boolean): void
+    /** Состояние и история графиков (за сутки) для этих серверов. */
+    snapshot(sessionIds: string[]): Promise<MonitorSnapshot>
+    /** Подключиться снова сейчас (в том числе после «нужен вход»). */
+    retry(sessionId: string): void
+    onUpdate(cb: (u: MonitorUpdate) => void): Unsubscribe
+  }
+  usage: {
+    /** Когда подключались к сессиям (для «частых» и «недавних») и какие файлы открывали. */
+    load(): Promise<UsageSnapshot>
+    /** Открыли файл на сервере — запомнить для быстрого перехода. */
+    addFile(sessionId: string, path: string): void
+    /** Файл или папку переименовали/переместили (to) или удалили (null) — поправить недавние файлы. */
+    moveFiles(sessionId: string, from: string, to: string | null): void
   }
   sftp: {
     home(connId: string): Promise<string>

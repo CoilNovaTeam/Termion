@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+import { MARK_LABELS, markMap } from '@shared/marks'
 import { countSessions, flatten, isInside, locate, type FlatRow } from '@shared/tree'
 import { currentFolderId } from '../hooks/useShortcuts'
 import {
@@ -15,6 +16,7 @@ import {
   toggleFolder
 } from '../store/actions'
 import { getState, isTerminal, useApp, type TerminalTab } from '../store/app'
+import { isOnDashboard, toggleDashboard } from '../store/dashboard'
 import { Icon } from './Icon'
 
 type DropPos = 'before' | 'after' | 'inside'
@@ -52,6 +54,7 @@ export function SessionsPanel() {
   const focusToken = useApp((s) => s.searchFocusToken)
 
   const rows = useMemo(() => flatten(tree, filter), [tree, filter])
+  const marks = useMemo(() => markMap(tree), [tree])
   const live = useMemo(() => new Set(tabs.filter((t): t is TerminalTab => isTerminal(t) && t.state === 'connected').map((t) => t.sessionId)), [tabs])
   const total = useMemo(() => countSessions(tree), [tree])
   const anyExpanded = useMemo(() => rows.some((r) => r.node.type === 'folder' && r.open), [rows])
@@ -155,7 +158,11 @@ export function SessionsPanel() {
         { label: 'Изменить…', icon: 'edit', hint: 'F2', onSelect: () => editNode(node.id) },
         { label: 'Дублировать', icon: 'duplicate', onSelect: () => void duplicateSession(node.id) },
         { label: 'Копировать адрес', icon: 'copy', onSelect: () => copyText(`${node.username}@${node.host}`, 'Адрес скопирован') },
-        { label: 'Новый макрос для сессии…', icon: 'bolt', onSelect: () => openDialog({ type: 'macro', editId: null, scope: { type: 'session', id: node.id } }) },
+        { label: 'Туннели…', icon: 'tunnel', onSelect: () => openDialog({ type: 'tunnels', sessionId: node.id }) },
+        { label: 'Новый макрос для сессии…', icon: 'bolt', onSelect: () => openDialog({ type: 'macro', editId: null, scope: { type: 'some', local: false, folders: [], sessions: [node.id] } }) },
+        ...(getState().settings.dashboard.enabled
+          ? [{ label: isOnDashboard(node.id) ? 'Убрать с обзора серверов' : 'Добавить на обзор серверов', icon: 'grid' as const, onSelect: () => toggleDashboard(node.id, true) }]
+          : []),
         'separator',
         { label: 'Удалить', icon: 'trash', hint: 'Del', danger: true, onSelect: () => askDelete(node.id) }
       ])
@@ -163,8 +170,8 @@ export function SessionsPanel() {
       showMenu(e.clientX, e.clientY, [
         { label: 'Новая сессия здесь', icon: 'plus', onSelect: () => openDialog({ type: 'session', editId: null, parentId: node.id }) },
         { label: 'Новая папка внутри', icon: 'folderPlus', onSelect: () => openDialog({ type: 'folder', editId: null, parentId: node.id }) },
-        { label: 'Переименовать…', icon: 'edit', hint: 'F2', onSelect: () => editNode(node.id) },
-        { label: 'Новый макрос для папки…', icon: 'bolt', onSelect: () => openDialog({ type: 'macro', editId: null, scope: { type: 'folder', id: node.id } }) },
+        { label: 'Изменить: название и метка…', icon: 'edit', hint: 'F2', onSelect: () => editNode(node.id) },
+        { label: 'Новый макрос для папки…', icon: 'bolt', onSelect: () => openDialog({ type: 'macro', editId: null, scope: { type: 'some', local: false, folders: [node.id], sessions: [] } }) },
         'separator',
         { label: 'Удалить папку', icon: 'trash', hint: 'Del', danger: true, onSelect: () => askDelete(node.id) }
       ])
@@ -329,16 +336,24 @@ export function SessionsPanel() {
           ]
             .filter(Boolean)
             .join(' ')
+          const mark = marks.get(n.id)
           return (
             <div
               key={n.id}
               data-id={n.id}
+              data-mark={mark}
               className={cls}
               role="treeitem"
               aria-selected={selectedId === n.id}
               aria-expanded={isFolder ? row.open : undefined}
               style={{ '--d': row.depth } as CSSProperties}
-              title={n.type === 'session' ? `${n.username}@${n.host}:${n.port} — двойной клик, чтобы подключиться` : undefined}
+              title={
+                n.type === 'session'
+                  ? `${mark ? `${MARK_LABELS[mark]} сервер · ` : ''}${n.username}@${n.host}:${n.port} — двойной клик, чтобы подключиться`
+                  : mark && n.mark
+                    ? `Метка папки: ${MARK_LABELS[mark].toLowerCase()}`
+                    : undefined
+              }
               draggable={!filter}
               onClick={() => onRowClick(row)}
               onDoubleClick={() => n.type === 'session' && openSession(n.id)}

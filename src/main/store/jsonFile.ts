@@ -54,7 +54,9 @@ export class JsonFile<T> {
   constructor(
     readonly file: string,
     private readonly parse: (raw: unknown) => ParseResult<T>,
-    private readonly fallback: () => T
+    private readonly fallback: () => T,
+    /** Без отступов — для больших служебных файлов, которые человек не правит (история графиков). */
+    private readonly compact = false
   ) {}
 
   async load(): Promise<LoadResult<T>> {
@@ -94,7 +96,7 @@ export class JsonFile<T> {
 
   /** Ставит запись в очередь. Данные сериализуются сразу, поэтому их можно менять после вызова. */
   save(data: T): Promise<void> {
-    const text = JSON.stringify(data, null, 2) + '\n'
+    const text = (this.compact ? JSON.stringify(data) : JSON.stringify(data, null, 2)) + '\n'
     const job = this.queue.then(() => this.write(text))
     this.queue = job.catch(() => undefined)
     return job

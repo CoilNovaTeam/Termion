@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react'
 import { useShortcuts } from '../hooks/useShortcuts'
 import { useApp } from '../store/app'
+import { CommandPalette } from './CommandPalette'
 import { ContextMenu } from './ContextMenu'
 import { DialogHost } from './dialogs/DialogHost'
 import { FilesPanel } from './FilesPanel'
@@ -35,6 +36,7 @@ export function App() {
       <ServerPanel />
       <DialogHost />
       <ContextMenu />
+      <CommandPalette />
       <Toasts />
     </div>
   )

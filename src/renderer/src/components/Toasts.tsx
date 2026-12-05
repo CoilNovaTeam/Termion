@@ -11,6 +11,18 @@ export function Toasts() {
         <div key={t.id} className={`toast ${t.kind}`} onClick={() => dismissToast(t.id)}>
           <Icon name={t.kind === 'error' ? 'warn' : t.kind === 'success' ? 'check' : 'info'} size={15} />
           <span>{t.text}</span>
+          {t.action && (
+            <button
+              className="toast-act"
+              onClick={(e) => {
+                e.stopPropagation()
+                dismissToast(t.id)
+                t.action?.run()
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
         </div>
       ))}
     </div>
