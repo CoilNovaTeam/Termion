@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { nodeMark } from '@shared/marks'
-import type { AuthMethod, SecretStatus, ServerMark } from '@shared/types'
-import { findSession, folders } from '@shared/tree'
+import { routeProblem } from '@shared/route'
+import type { AuthMethod, SecretStatus, ServerMark, SessionNode, SessionRoute } from '@shared/types'
+import { findSession, folders, walk } from '@shared/tree'
 import { normalizeHost, normalizeKeyPath, normalizeName, normalizePort, normalizeUsername } from '@shared/validate'
 import { api, errorText } from '../../api'
-import { closeDialog, openSession, saveSession, toast, type PasswordChange } from '../../store/actions'
+import { closeDialog, openDialog, openSession, saveSession, toast, type PasswordChange } from '../../store/actions'
 import { useApp } from '../../store/app'
+import { proxyAddress } from '../../store/proxies'
 import { Icon } from '../Icon'
 import { MarkPicker } from '../marks'
 import { Modal } from './Modal'
@@ -44,6 +46,26 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
   const macros = useApp((s) => s.macros)
   const [onConnect, setOnConnect] = useState(existing?.onConnect ?? '')
   const [mark, setMark] = useState<ServerMark | 'none' | undefined>(existing?.mark)
+  const proxies = useApp((s) => s.proxies)
+  const [routeKind, setRouteKind] = useState<'direct' | SessionRoute['type']>(existing?.via?.type ?? 'direct')
+  const [proxyId, setProxyId] = useState(existing?.via?.type === 'proxy' ? existing.via.proxyId : (proxies[0]?.id ?? ''))
+  const [jumpId, setJumpId] = useState(existing?.via?.type === 'jump' ? existing.via.sessionId : '')
+  // Через какие серверы можно подключаться: все, кроме этой сессии и тех, что сами идут через неё (петля).
+  const jumpOptions = useMemo(() => {
+    const all: SessionNode[] = []
+    walk(tree, (n) => {
+      if (n.type === 'session') all.push(n)
+    })
+    const selfId = editId ?? '\u0000new'
+    const find = (id: string) => all.find((n) => n.id === id) ?? null
+    return all
+      .filter((n) => n.id !== selfId)
+      .map((n) => {
+        const probe: SessionNode = { ...(existing ?? n), id: selfId, name: existing?.name ?? 'эта сессия', via: { type: 'jump', sessionId: n.id } }
+        const problem = routeProblem(probe, (id) => (id === selfId ? probe : find(id)), (id) => proxies.some((p) => p.id === id))
+        return { session: n, problem }
+      })
+  }, [tree, editId, existing, proxies])
   // Метка, которая достанется от выбранной папки (и папок над ней).
   const inherited = folder ? nodeMark(tree, folder) : null
   const [secret, setSecret] = useState<SecretStatus | null>(null)
@@ -69,7 +91,21 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
   const username = normalizeUsername(form.username)
   const keyPath = normalizeKeyPath(form.keyPath)
   const nameOk = !form.name.trim() || !!normalizeName(form.name)
+  const via: SessionRoute | undefined =
+    routeKind === 'proxy' && proxies.some((p) => p.id === proxyId)
+      ? { type: 'proxy', proxyId }
+      : routeKind === 'jump' && jumpOptions.some((o) => o.session.id === jumpId && !o.problem)
+        ? { type: 'jump', sessionId: jumpId }
+        : undefined
   const errors = {
+    route:
+      routeKind === 'proxy' && !via
+        ? proxies.length
+          ? 'Выберите прокси'
+          : 'Прокси пока нет'
+        : routeKind === 'jump' && !via
+          ? 'Выберите сервер, через который подключаться'
+          : null,
     host: host ? null : form.host.trim() ? 'Некорректный адрес: только буквы, цифры, точки, дефисы или IPv6' : 'Укажите адрес сервера',
     port: port ? null : 'Порт — число от 1 до 65535',
     username: username ? null : 'Укажите пользователя (без пробелов)',
@@ -100,7 +136,17 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
       const id = await saveSession(
         editId,
         folder || null,
-        { name: normalizeName(form.name) ?? host, host, port, username, auth: form.auth, keyPath, onConnect: macros.some((m) => m.id === onConnect) ? onConnect : '', mark: mark === 'none' && !inherited ? undefined : mark },
+        {
+          name: normalizeName(form.name) ?? host,
+          host,
+          port,
+          username,
+          auth: form.auth,
+          keyPath,
+          onConnect: macros.some((m) => m.id === onConnect) ? onConnect : '',
+          mark: mark === 'none' && !inherited ? undefined : mark,
+          via
+        },
         passwordChange()
       )
       closeDialog()
@@ -190,6 +236,67 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
           <input className="mono" value={form.username} onChange={(e) => set('username', e.target.value)} spellCheck={false} />
           {show('username') && <span className="err">{errors.username}</span>}
         </label>
+
+        <div className={`fld${show('route') ? ' invalid' : ''}`}>
+          <span className="fld-label">Подключение</span>
+          <div className="seg" role="radiogroup" aria-label="Как подключаться">
+            {(
+              [
+                ['direct', 'plug', 'Напрямую'],
+                ['proxy', 'globe', 'Через прокси'],
+                ['jump', 'server', 'Через сервер']
+              ] as const
+            ).map(([value, icon, label]) => (
+              <button key={value} type="button" role="radio" aria-checked={routeKind === value} className={routeKind === value ? 'on' : ''} onClick={() => setRouteKind(value)}>
+                <Icon name={icon} />
+                {label}
+              </button>
+            ))}
+          </div>
+          {routeKind === 'proxy' &&
+            (proxies.length ? (
+              <>
+                <select aria-label="Прокси для подключения" value={proxies.some((p) => p.id === proxyId) ? proxyId : ''} onChange={(e) => setProxyId(e.target.value)}>
+                  {!proxies.some((p) => p.id === proxyId) && <option value="">— выберите прокси —</option>}
+                  {proxies.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} — {proxyAddress(p)}
+                    </option>
+                  ))}
+                </select>
+                <span className="hint-text">Termion соединится с сервером через прокси, а ключ сервера и вход проверит как обычно.</span>
+              </>
+            ) : (
+              <p className="note">
+                <Icon name="globe" />
+                <span>
+                  Прокси пока нет. Создайте его на доступном сервере (правый щелчок по сессии → «Создать прокси на этом сервере…») или добавьте свой в окне{' '}
+                  <button type="button" className="link-btn" onClick={() => openDialog({ type: 'proxies' })}>
+                    «Прокси»
+                  </button>
+                  . Если на промежуточный сервер можно войти по SSH, прокси не нужен — выберите «Через сервер».
+                </span>
+              </p>
+            ))}
+          {routeKind === 'jump' &&
+            (jumpOptions.length ? (
+              <>
+                <select aria-label="Промежуточный сервер" value={jumpOptions.some((o) => o.session.id === jumpId && !o.problem) ? jumpId : ''} onChange={(e) => setJumpId(e.target.value)}>
+                  <option value="">— выберите сервер —</option>
+                  {jumpOptions.map(({ session: o, problem }) => (
+                    <option key={o.id} value={o.id} disabled={!!problem} title={problem ?? undefined}>
+                      {o.name} — {o.username}@{o.host}
+                      {problem ? ' (петля)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="hint-text">Termion сначала войдёт на этот сервер, а с него — сюда. Как ssh -J: ключи и пароли обоих серверов спрашиваются как обычно.</span>
+              </>
+            ) : (
+              <span className="hint-text">Других сессий пока нет — сначала добавьте сервер, через который подключаться.</span>
+            ))}
+          {show('route') && !(routeKind === 'proxy' && !proxies.length) && <span className="err">{errors.route}</span>}
+        </div>
 
         <div className="fld">
           <span className="fld-label">Вход</span>

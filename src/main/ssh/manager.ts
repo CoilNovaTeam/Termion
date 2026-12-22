@@ -4,7 +4,7 @@
 
 import type { Client } from 'ssh2'
 import { IPC } from '@shared/ipc'
-import type { PromptPayload, PromptResponse, ServerStats, SessionNode, StatsMode, TunnelStatus } from '@shared/types'
+import type { NoticeLevel, PromptPayload, PromptResponse, ServerStats, SessionNode, StatsMode, TunnelStatus } from '@shared/types'
 import { newId } from '@shared/tree'
 import { LIMITS, isValidId } from '@shared/validate'
 import { LocalTerminal } from '../local/localTerminal'
@@ -69,6 +69,8 @@ const clampSize = (n: unknown, min: number, max: number, fallback: number): numb
 export class ConnectionManager {
   private readonly conns = new Map<string, Connection>()
   private readonly prompts = new Map<string, PendingPrompt>()
+  /** Служебные подключения по id задачи (чтобы окно могло отменить ожидание входа). */
+  private readonly jobs = new Map<string, string>()
 
   constructor(private readonly deps: ManagerDeps) {}
 
@@ -218,6 +220,86 @@ export class ConnectionManager {
       return { client, probe: conn.probe }
     }
     return null
+  }
+
+  /**
+   * Служебная работа на сервере (поставить или удалить прокси). Через подключение открытой
+   * вкладки этого сервера, а если её нет — через своё подключение без терминала: вопросы
+   * о ключе и пароле приходят в окно как обычно. Сообщения о ходе входа — в onNotice.
+   */
+  async withServer<T>(
+    owner: Owner,
+    sessionId: string,
+    job: (client: Client) => Promise<T>,
+    opts: { jobId?: string; onNotice?: (level: NoticeLevel, text: string) => void } = {}
+  ): Promise<T> {
+    const tab = this.tabSource(sessionId)
+    if (tab) return job(tab.client)
+    const session = this.deps.findSession(sessionId)
+    if (!session) throw new Error('Сессия сервера не найдена — возможно, её удалили.')
+    const connId = `work-${newId()}`
+    const { findSession: _ignored, onConnected: _alsoIgnored, ...sshDeps } = this.deps
+    let lastError = ''
+    let cancel: (err: Error) => void = () => undefined
+    const ready = new Promise<Client>((resolve, reject) => {
+      cancel = reject
+      const ssh = new SshSession(
+        connId,
+        session,
+        {
+          ...sshDeps,
+          prompt: (payload) => this.ask(owner, connId, payload),
+          events: {
+            data: () => undefined,
+            info: () => undefined,
+            notice: (level, text) => {
+              if (level === 'error') lastError = text
+              opts.onNotice?.(level, text)
+            },
+            state: (state) => {
+              if (state === 'connected' && ssh.readyClient) resolve(ssh.readyClient)
+              else if (state === 'failed' || state === 'closed') reject(new Error(lastError || 'Не удалось подключиться к серверу.'))
+            }
+          }
+        },
+        { cols: 80, rows: 24, shell: false }
+      )
+      // Закрыли окно или отменили задачу — ожидание входа тоже заканчивается.
+      const term: Terminal = {
+        get isActive() {
+          return ssh.isActive
+        },
+        start: () => ssh.start(),
+        write: () => undefined,
+        resize: () => undefined,
+        ack: () => undefined,
+        dispose: () => {
+          ssh.dispose()
+          reject(new Error('Отменено.'))
+        }
+      }
+      this.conns.set(connId, { term, sessionId: null, ssh, owner, fs: null, transfers: null, probe: null, tunnels: null })
+      if (opts.jobId) this.jobs.set(opts.jobId, connId)
+      term.start()
+    })
+    try {
+      return await job(await ready)
+    } finally {
+      cancel(new Error('Отменено.'))
+      this.conns.get(connId)?.term.dispose()
+      this.release(connId)
+      if (opts.jobId) this.jobs.delete(opts.jobId)
+    }
+  }
+
+  /** Отменить служебную задачу, пока идёт вход на сервер. */
+  cancelJob(jobId: unknown): void {
+    if (typeof jobId !== 'string') return
+    const connId = this.jobs.get(jobId)
+    const conn = connId ? this.conns.get(connId) : undefined
+    if (!conn || !connId) return
+    conn.term.dispose()
+    this.release(connId)
   }
 
   /** Включить туннель сессии. Описание берётся из сохранённой сессии, а не из окна. */

@@ -82,7 +82,7 @@ interface Target {
 /** Замеры чаще не делаем: за доли секунды счётчики ЦП и сети почти не меняются, значения скачут. */
 const MIN_SAMPLE_GAP = 2000
 
-const sessionKey = (s: SessionNode) => [s.host, s.port, s.username, s.auth, s.keyPath].join('\n')
+const sessionKey = (s: SessionNode) => [s.host, s.port, s.username, s.auth, s.keyPath, JSON.stringify(s.via ?? null)].join('\n')
 
 const NEED_TEXT: Record<MonitorNeed, string> = {
   'hostkey-new': 'Ключ сервера ещё не подтверждён. Подключитесь один раз и подтвердите его.',

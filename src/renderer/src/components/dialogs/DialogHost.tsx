@@ -5,6 +5,9 @@ import { FolderDialog } from './FolderDialog'
 import { HotkeysDialog } from './HotkeysDialog'
 import { MacroDialog } from './MacroDialog'
 import { PromptDialog } from './PromptDialog'
+import { ProxiesDialog } from './ProxiesDialog'
+import { ProxyCreateDialog } from './ProxyCreateDialog'
+import { ProxyEditDialog } from './ProxyEditDialog'
 import { SessionDialog } from './SessionDialog'
 import { SettingsDialog } from './SettingsDialog'
 import { TunnelsDialog } from './TunnelsDialog'
@@ -25,6 +28,9 @@ export function DialogHost() {
       {dialog?.type === 'macro' && <MacroDialog key={`m-${dialog.editId}`} editId={dialog.editId} scope={dialog.scope} />}
       {dialog?.type === 'move' && <MoveDialog key={dialog.paths.join('|')} paths={dialog.paths} dir={dialog.dir} />}
       {dialog?.type === 'tunnels' && <TunnelsDialog key={dialog.sessionId} sessionId={dialog.sessionId} />}
+      {dialog?.type === 'proxies' && <ProxiesDialog />}
+      {dialog?.type === 'proxy-create' && <ProxyCreateDialog key={`pc-${dialog.sessionId}`} sessionId={dialog.sessionId} back={dialog.back} />}
+      {dialog?.type === 'proxy-edit' && <ProxyEditDialog key={`pe-${dialog.editId}`} editId={dialog.editId} back={dialog.back} />}
       {/* Вопросы от SSH — поверх любых окон: подключение ждёт ответа. */}
       {prompt && <PromptDialog key={prompt.promptId} prompt={prompt} />}
     </>

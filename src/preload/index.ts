@@ -36,6 +36,17 @@ const api: TermionApi = {
     load: () => ipcRenderer.invoke(IPC.sessionsLoad),
     save: (tree) => ipcRenderer.invoke(IPC.sessionsSave, tree)
   },
+  proxies: {
+    list: () => ipcRenderer.invoke(IPC.proxiesList),
+    save: (req) => ipcRenderer.invoke(IPC.proxySave, req),
+    remove: (id) => ipcRenderer.invoke(IPC.proxyRemove, id),
+    reveal: (id) => ipcRenderer.invoke(IPC.proxyReveal, id),
+    check: (draft, sessionId) => ipcRenderer.invoke(IPC.proxyCheck, draft, sessionId ?? null),
+    create: (req) => ipcRenderer.invoke(IPC.proxyCreate, req),
+    uninstall: (id, sudoPassword) => ipcRenderer.invoke(IPC.proxyUninstall, id, sudoPassword ?? null),
+    cancel: (jobId) => ipcRenderer.send(IPC.proxyCancel, jobId),
+    onProgress: (cb) => subscribe(IPC.evProxyProgress, cb)
+  },
   monitor: {
     watch: (ids, visible) => ipcRenderer.send(IPC.monitorWatch, ids, visible),
     snapshot: (ids) => ipcRenderer.invoke(IPC.monitorSnapshot, ids),

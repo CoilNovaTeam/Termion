@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import electronPath from 'electron'
 import { _electron as electron } from 'playwright-core'
-import { generateKey, startTestServer, TEST_HOME, TEST_USER } from '../tests/helpers/sshServer.ts'
+import { findPython, generateKey, startTestServer, TEST_HOME, TEST_USER } from '../tests/helpers/sshServer.ts'
 
 const root = resolve(fileURLToPath(import.meta.url), '../..')
 const shots = join(root, 'test-results', 'e2e')
@@ -389,7 +389,8 @@ const clientKeyPath = join(keyDir, 'id_ed25519')
 writeFileSync(clientKeyPath, clientKey.private)
 const hostKey = generateKey().private
 
-const server = await startTestServer({ password: PASSWORD, sftpRoot, hostKey, clientKeys: [clientKey.parsed] })
+// proxyHost: на этот «сервер» можно поставить прокси Termion (тестовый сервер запустит настоящий прокси на 127.0.0.1).
+const server = await startTestServer({ password: PASSWORD, sftpRoot, hostKey, clientKeys: [clientKey.parsed], proxyHost: {} })
 // Второй «сервер» для обзора: другой Linux и почти заполненный диск.
 const server2 = await startTestServer({ hostKey, clientKeys: [clientKey.parsed], fakeLinux: { os: 'Debian GNU/Linux 12 (bookworm)', rootUsedPct: 93 } })
 seedServerFiles(server)
@@ -979,6 +980,104 @@ try {
   await tn.getByRole('button', { name: 'Готово' }).click()
   echoServer.close()
   log('Туннель: добавлен, включён одной кнопкой, соединение доходит до службы за сервером; сохранён в сессии; выключение закрывает порт')
+
+  // ---------- прокси: создать на сервере, подключиться через него, удалить ----------
+  if (!findPython()) {
+    log('Прокси: пропущено — на компьютере нет Python 3 (тестовый сервер запускает настоящий прокси Termion)')
+  } else {
+    const behind = await startTestServer({ password: PASSWORD })
+    try {
+      await win.locator('.titlebar button[aria-label="Прокси"]').click()
+      const pxModal = win.locator('.modal', { hasText: 'Для серверов, к которым не подключиться напрямую' })
+      await pxModal.locator('.px-empty', { hasText: 'Прокси пока нет' }).waitFor()
+      await win.waitForTimeout(300) // окно появляется с анимацией
+      await shot(win, 'v1-proxies-empty')
+      await pxModal.getByRole('button', { name: 'Создать на сервере…' }).click()
+      const pc = win.locator('.modal', { hasText: 'Termion поставит свой прокси на сервер' })
+      await pc.waitFor()
+      const testId = JSON.parse(readFileSync(join(dataDir, 'sessions.json'), 'utf8')).tree[0].children[0].id
+      await pc.getByLabel('Сервер, на котором будет работать прокси').selectOption(testId)
+      const proxyPort = await freePort()
+      await pc.getByLabel('Порт').fill(String(proxyPort))
+      if ((await pc.getByLabel('Пароль').inputValue()).length !== 20) fail('пароль прокси не сгенерирован')
+      await shot(win, 'v2-proxy-create')
+      await pc.getByRole('button', { name: 'Создать прокси' }).click()
+      const ready = win.locator('.modal', { hasText: 'Прокси работает' })
+      await ready.waitFor({ timeout: 30_000 })
+      if (!(await ready.innerText()).includes(`socks5://127.0.0.1:${proxyPort}`)) fail('в итоге нет адреса SOCKS5')
+      if (!server.proxies.has(`termion-proxy-${proxyPort}`)) fail('на тестовом сервере не запущен прокси')
+      await shot(win, 'v3-proxy-ready')
+      await ready.getByRole('button', { name: 'Готово' }).click()
+      const pxCard = pxModal.locator('.px-card', { hasText: 'Тестовый сервер — прокси' })
+      await pxCard.waitFor()
+      await pxCard.getByTitle('Проверить с этого компьютера').click()
+      await pxCard.locator('.px-status.ok').waitFor({ timeout: 15_000 })
+      await shot(win, 'v4-proxies-list')
+      await pxModal.getByRole('button', { name: 'Готово' }).click()
+      log('Прокси на сервере: мастер (сервер, случайный порт и пароль), установка, адреса; в списке — «работает» после проверки')
+
+      await win.keyboard.press('Control+Shift+N')
+      await win.getByLabel('Название').fill('За прокси')
+      await win.getByLabel('Адрес сервера').fill(`${TEST_USER}@127.0.0.1:${behind.port}`)
+      await win.getByLabel('Название').click()
+      await win.getByRole('radio', { name: 'Через прокси' }).click()
+      if (!(await win.getByLabel('Прокси для подключения').inputValue())) fail('прокси не выбран сам, хотя он единственный')
+      await shot(win, 'v5-session-route')
+      await win.getByRole('button', { name: 'Сохранить и подключиться' }).click()
+      await win.getByRole('button', { name: 'Доверять и подключиться' }).click()
+      await win.getByPlaceholder('пароль', { exact: true }).fill(PASSWORD)
+      await win.keyboard.press('Enter')
+      await waitStatus(win, 'Подключено')
+      await win.locator('.status', { hasText: 'через «Тестовый сервер — прокси»' }).waitFor()
+      await win.locator('.row.sess', { hasText: 'За прокси' }).locator('.route-ic').waitFor()
+      await win.keyboard.press('Control+Shift+F')
+      const routeSearch = win.locator('.term-view.active .tsearch')
+      await routeSearch.waitFor()
+      await win.keyboard.type('Через прокси')
+      await until(async () => /^1 из 1$/.test((await routeSearch.locator('.ts-count').innerText()).trim()), 'в терминале нет сообщения о подключении через прокси')
+      await win.keyboard.press('Escape')
+      await typeInTerminal(win, 'hello via proxy')
+      await waitServerLine(behind, 'hello via proxy')
+      await shot(win, 'v6-via-proxy')
+      // Ctrl+Shift+N создаёт сессию в текущей папке — ищем по всему дереву.
+      const findNode = (nodes, name) => {
+        for (const n of nodes ?? []) {
+          if (n.name === name) return n
+          const inner = n.type === 'folder' ? findNode(n.children, name) : null
+          if (inner) return inner
+        }
+        return null
+      }
+      const viaSaved = (d) => findNode(d.tree, 'За прокси')?.via?.type === 'proxy'
+      if (!viaSaved(await readJsonWhen(join(dataDir, 'sessions.json'), viaSaved))) fail('маршрут сессии не сохранён')
+      await win.keyboard.press('Control+Shift+W')
+      log('Сессия «Через прокси»: подключение через созданный прокси, значок в списке, «через …» в строке состояния')
+
+      await win.locator('.titlebar button[aria-label="Прокси"]').click()
+      await pxCard.getByTitle('Удалить…').click()
+      await pxCard.locator('.px-remove', { hasText: 'станет подключаться напрямую' }).waitFor()
+      await shot(win, 'v7-proxy-remove')
+      await pxCard.getByRole('button', { name: 'Удалить с сервера' }).click()
+      await pxCard.waitFor({ state: 'detached', timeout: 20_000 })
+      await pxModal.locator('.px-empty').waitFor()
+      if (server.proxies.size) fail('прокси остался на тестовом сервере')
+      const viaGone = (d) => {
+        const n = findNode(d.tree, 'За прокси')
+        return !!n && !n.via
+      }
+      if (!viaGone(await readJsonWhen(join(dataDir, 'sessions.json'), viaGone))) fail('сессия всё ещё подключается через удалённый прокси')
+      await pxModal.getByRole('button', { name: 'Готово' }).click()
+      await win.locator('.row.sess', { hasText: 'За прокси' }).click({ button: 'right' })
+      await win.locator('.ctx-item', { hasText: 'Удалить' }).click()
+      await win.locator('.modal').getByRole('button', { name: 'Удалить' }).click()
+      await win.locator('.row.sess', { hasText: 'За прокси' }).waitFor({ state: 'detached' })
+      await win.locator('.tab.is-term', { hasText: 'Тестовый сервер' }).first().click()
+      await waitStatus(win, 'Подключено')
+      log('Удаление прокси с сервера: служба остановлена, сессия снова подключается напрямую')
+    } finally {
+      await behind.close()
+    }
+  }
 
   // ---------- файл из Проводника — в терминал ----------
   await typeInTerminal(win, 'cd app')

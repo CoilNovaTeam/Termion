@@ -30,6 +30,7 @@ import type { DragOutService } from './ssh/dragOut'
 import type { MonitorHistory } from './monitor/history'
 import type { MonitorHub } from './monitor/hub'
 import type { UsageStore } from './store/usage'
+import type { ProxyService } from './proxy/service'
 
 export interface IpcContext {
   isTrusted(sender: Electron.WebContents): boolean
@@ -48,6 +49,7 @@ export interface IpcContext {
   monitor: MonitorHub
   history: MonitorHistory
   usage: UsageStore
+  proxies: ProxyService
 }
 
 /** Список id сессий из окна: только корректные, без повторов и не больше разумного. */
@@ -257,6 +259,22 @@ export function registerIpc(ctx: IpcContext): void {
   handle(IPC.sshTunnelStart, (e, connId, tunnelId) => ctx.manager.tunnelStart(e.sender.id, connId, tunnelId))
   on(IPC.sshTunnelStop, (e, connId, tunnelId) => ctx.manager.tunnelStop(e.sender.id, connId, tunnelId))
   handle(IPC.sshTunnels, (e, connId) => ctx.manager.tunnels(e.sender.id, connId))
+
+  // ---------- прокси ----------
+  // Окно не передаёт сведения о службе на сервере: их пишет только сам Termion при создании.
+  handle(IPC.proxiesList, () => ctx.proxies.list())
+  handle(IPC.proxySave, (_e, req) => ctx.proxies.save(req))
+  handle(IPC.proxyRemove, (_e, id) => ctx.proxies.remove(id))
+  handle(IPC.proxyReveal, (_e, id) => ctx.proxies.reveal(id))
+  handle(IPC.proxyCheck, (_e, draft, sessionId) => ctx.proxies.check(draft, sessionId))
+  handle(IPC.proxyCreate, (e, req) => {
+    const sender = e.sender
+    return ctx.proxies.create(sender, req, (p) => {
+      if (!sender.isDestroyed()) sender.send(IPC.evProxyProgress, p)
+    })
+  })
+  handle(IPC.proxyUninstall, (e, id, sudoPassword) => ctx.proxies.uninstall(e.sender, id, sudoPassword))
+  on(IPC.proxyCancel, (_e, jobId) => ctx.proxies.cancel(jobId))
 
   // ---------- обзор серверов ----------
   // Окно передаёт только id сохранённых сессий: адреса и способы входа берутся из sessions.json.

@@ -16,9 +16,11 @@ interface SecretsData {
   version: 1
   sessions: Record<string, { password: string }>
   keys: Record<string, { passphrase: string }>
+  /** Пароли прокси по id прокси. */
+  proxies: Record<string, { password: string }>
 }
 
-const empty = (): SecretsData => ({ version: 1, sessions: {}, keys: {} })
+const empty = (): SecretsData => ({ version: 1, sessions: {}, keys: {}, proxies: {} })
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
@@ -28,6 +30,11 @@ function parseSecrets(raw: unknown): { value: SecretsData; issues: string[] } {
   if (isRecord(raw.sessions)) {
     for (const [id, entry] of Object.entries(raw.sessions)) {
       if (isRecord(entry) && typeof entry.password === 'string') value.sessions[id] = { password: entry.password }
+    }
+  }
+  if (isRecord(raw.proxies)) {
+    for (const [id, entry] of Object.entries(raw.proxies)) {
+      if (isRecord(entry) && typeof entry.password === 'string') value.proxies[id] = { password: entry.password }
     }
   }
   if (isRecord(raw.keys)) {
@@ -99,6 +106,24 @@ export class SecretsStore {
       delete this.data.keys[id]
     } else {
       this.data.keys[id] = { passphrase: this.encrypt(passphrase) }
+    }
+    await this.file.save(this.data)
+  }
+
+  hasProxyPassword(proxyId: string): boolean {
+    return !!this.data.proxies[proxyId]
+  }
+
+  getProxyPassword(proxyId: string): string | null {
+    return this.decrypt(this.data.proxies[proxyId]?.password, `пароль прокси ${proxyId}`)
+  }
+
+  async setProxyPassword(proxyId: string, password: string | null): Promise<void> {
+    if (password === null) {
+      if (!this.data.proxies[proxyId]) return
+      delete this.data.proxies[proxyId]
+    } else {
+      this.data.proxies[proxyId] = { password: this.encrypt(password) }
     }
     await this.file.save(this.data)
   }

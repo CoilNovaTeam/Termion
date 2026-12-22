@@ -156,6 +156,29 @@ function TunnelsButton({ tab }: { tab: TerminalTab }) {
   )
 }
 
+/** Маршрут подключения вкладки: через прокси или через другой сервер. */
+function RouteChip({ tab }: { tab: TerminalTab }) {
+  const label = useApp((s) => {
+    const via = tab.via
+    if (!via) return null
+    if (via.type === 'proxy') return s.proxies.find((p) => p.id === via.proxyId)?.name ?? 'удалённый прокси'
+    return findSession(s.tree, via.sessionId)?.name ?? 'удалённый сервер'
+  })
+  if (!tab.via || !label) return null
+  const proxy = tab.via.type === 'proxy'
+  return proxy ? (
+    <button className="st st-btn" title="Подключение идёт через прокси — открыть список прокси" onClick={() => openDialog({ type: 'proxies' })}>
+      <Icon name="globe" />
+      через «{label}»
+    </button>
+  ) : (
+    <span className="st" title="Подключение идёт через промежуточный сервер (как ssh -J)">
+      <Icon name="server" />
+      через «{label}»
+    </span>
+  )
+}
+
 function TerminalStatus({ tab }: { tab: TerminalTab }) {
   const sessions = useApp((s) => s.tabs.filter((t) => isTerminal(t) && !t.local && t.state === 'connected').length)
   const filesRoot = useApp((s) => filesRootLabel(s.files[tab.id]))
@@ -175,6 +198,7 @@ function TerminalStatus({ tab }: { tab: TerminalTab }) {
         {STATE_TEXT[tab.state]}
       </span>
       <span className="st mono">{target}</span>
+      <RouteChip tab={tab} />
       {tab.info && (
         <>
           <span className="st" title={`Вход: ${tab.info.authMethod}`}>

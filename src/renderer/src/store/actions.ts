@@ -1,8 +1,8 @@
 // Действия интерфейса: дерево сессий, вкладки, подключения, настройки, окна и уведомления.
 // Файлы на сервере — в files.ts, редактор — в editors.ts.
 
-import type { AuthMethod, LocalShell, PromptResponse, ServerMark, SessionNode, Settings, TreeNode } from '@shared/types'
-import { countSessions, findSession, insertNode, locate, moveNode, newId, removeNode, setAllExpanded, updateNode } from '@shared/tree'
+import type { AuthMethod, LocalShell, PromptResponse, ServerMark, SessionNode, SessionRoute, Settings, TreeNode } from '@shared/types'
+import { countSessions, findSession, insertNode, locate, moveNode, newId, removeNode, sessionIds, setAllExpanded, updateNode, walk } from '@shared/tree'
 import type { CloseInfo } from '@shared/api'
 import { api, errorText } from '../api'
 import * as editors from '../editor/registry'
@@ -18,6 +18,7 @@ import { confirmPaste } from './safety'
 import { broadcastTargets, watchSplit } from './split'
 import { startTunnels } from './tunnels'
 import { forgetServer, startMonitor } from './monitor'
+import { loadProxies } from './proxies'
 
 // ---------- уведомления, меню, окна ----------
 
@@ -160,6 +161,8 @@ export interface SessionInput {
   onConnect: string
   /** Метка; не задана — как у папки. */
   mark?: ServerMark | 'none'
+  /** Маршрут: через прокси или через другой сервер; не задан — напрямую. */
+  via?: SessionRoute
 }
 
 export type PasswordChange = { kind: 'keep' } | { kind: 'set'; value: string } | { kind: 'clear' }
@@ -181,13 +184,14 @@ export async function saveSession(
       const updated: SessionNode = { ...(n as SessionNode), ...input }
       if (!input.onConnect) delete updated.onConnect
       if (!input.mark) delete updated.mark
+      if (!input.via) delete updated.via
       return updated
     })
     if ((found.parent?.id ?? null) !== parentId) next = moveNode(next, editId, parentId)
   } else {
     id = newId()
-    const { onConnect, mark, ...fields } = input
-    next = insertNode(tree, { type: 'session', id, ...fields, ...(onConnect ? { onConnect } : {}), ...(mark ? { mark } : {}) }, parentId)
+    const { onConnect, mark, via, ...fields } = input
+    next = insertNode(tree, { type: 'session', id, ...fields, ...(onConnect ? { onConnect } : {}), ...(mark ? { mark } : {}), ...(via ? { via } : {}) }, parentId)
   }
   if (parentId) next = updateNode(next, parentId, (n) => (n.type === 'folder' ? { ...n, expanded: true } : n))
   const oldName = editId ? findSession(tree, editId)?.name : undefined
@@ -234,19 +238,38 @@ export function askDelete(id: string): void {
   const found = locate(getState().tree, id)
   if (!found) return
   const node = found.node
+  // Сессии снаружи удаляемого, которые подключаются через удаляемые серверы, — станут подключаться напрямую.
+  const removed = new Set(node.type === 'session' ? [node.id] : sessionIds(node.children))
+  const orphans: SessionNode[] = []
+  walk(getState().tree, (n) => {
+    if (n.type === 'session' && !removed.has(n.id) && n.via?.type === 'jump' && removed.has(n.via.sessionId)) orphans.push(n)
+  })
+  const orphanNote = orphans.length
+    ? ` Через ${node.type === 'session' ? 'этот сервер' : 'эти серверы'} подключаются: ${orphans
+        .slice(0, 3)
+        .map((s) => `«${s.name}»`)
+        .join(', ')}${orphans.length > 3 ? ` и ещё ${orphans.length - 3}` : ''} — они станут подключаться напрямую.`
+    : ''
   const message =
-    node.type === 'session'
+    (node.type === 'session'
       ? `Сессия «${node.name}» (${node.username}@${node.host}) будет удалена вместе с сохранённым паролем. Открытые вкладки останутся.`
       : node.children.length
         ? `Папка «${node.name}» будет удалена вместе со всем содержимым (сессий внутри: ${countSessions(node.children)}).`
-        : `Пустая папка «${node.name}» будет удалена.`
+        : `Пустая папка «${node.name}» будет удалена.`) + orphanNote
   confirmAction({
     title: node.type === 'session' ? 'Удалить сессию?' : 'Удалить папку?',
     message,
     confirmLabel: 'Удалить',
     danger: true,
     onConfirm: async () => {
-      const next = removeNode(getState().tree, id)
+      let next = removeNode(getState().tree, id)
+      for (const o of orphans) {
+        next = updateNode(next, o.id, (n) => {
+          if (n.type !== 'session') return n
+          const { via: _drop, ...rest } = n
+          return rest
+        })
+      }
       await setTree(next)
       if (getState().selectedId === id) setState({ selectedId: found.parent?.id ?? null })
       toast(node.type === 'session' ? 'Сессия удалена' : 'Папка удалена', 'success')
@@ -336,6 +359,7 @@ export function openSession(sessionId: string): string | null {
     port: s.port,
     username: s.username,
     auth: s.auth,
+    via: s.via ?? null,
     cols: 0,
     rows: 0,
     cwd: null,
@@ -383,6 +407,7 @@ export function openLocal(shellId?: string): void {
     port: 0,
     username: '',
     auth: 'password',
+    via: null,
     cols: 0,
     rows: 0,
     cwd: null,
@@ -437,6 +462,7 @@ export async function connectTab(tabId: string): Promise<void> {
     port: s.port,
     username: s.username,
     auth: s.auth,
+    via: s.via ?? null,
     cols,
     rows
   })
@@ -698,6 +724,7 @@ export async function init(): Promise<void> {
     terminals.applySettings(s)
   })
   setState({ ready: true, info, settings, tree, shells, macros, usage: usage.visits, recentFiles: usage.files })
+  loadProxies().catch((err) => toast(`Список прокси не загрузился: ${errorText(err)}`, 'error', 8000))
   startDashboard()
   for (const text of info.startupNotices) toast(text, 'error', 15000)
 }

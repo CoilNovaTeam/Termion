@@ -11,10 +11,12 @@ import type {
   MonitorPoint,
   MonitorServer,
   PromptRequest,
+  ProxyItem,
   RecentFile,
   RemoteEntry,
   RemoteFileMeta,
   ServerStats,
+  SessionRoute,
   Settings,
   TextEncodingId,
   TransferJob,
@@ -41,6 +43,8 @@ export interface TerminalTab {
   port: number
   username: string
   auth: AuthMethod
+  /** Маршрут на момент подключения: через прокси или через другой сервер. */
+  via: SessionRoute | null
   cols: number
   rows: number
   /** Текущая папка оболочки (по заголовку окна или OSC 7), если сервер её сообщает. */
@@ -132,6 +136,12 @@ export type DialogState =
   | { type: 'move'; tabId: string; paths: string[]; dir: string }
   /** Туннели сессии: список, включение, добавление. */
   | { type: 'tunnels'; sessionId: string }
+  /** Прокси: список, проверка, адреса, удаление. */
+  | { type: 'proxies' }
+  /** Создать прокси Termion на сервере сессии. back — куда вернуться после (например, к списку прокси). */
+  | { type: 'proxy-create'; sessionId: string | null; back?: 'proxies' }
+  /** Добавить свой прокси или изменить сохранённый. */
+  | { type: 'proxy-edit'; editId: string | null; back?: 'proxies' }
 
 export interface MenuItem {
   label: string
@@ -208,6 +218,8 @@ export interface AppState {
   /** Терминалы компьютера, найденные при запуске. */
   shells: LocalShell[]
   macros: Macro[]
+  /** Прокси (без паролей: они в главном процессе). */
+  proxies: ProxyItem[]
   /** Какой макрос сейчас печатается в какой вкладке (tabId → id макроса). */
   macroRuns: Record<string, string>
   prompts: PromptRequest[]
@@ -245,6 +257,7 @@ export const useApp = create<AppState>(() => ({
   badges: {},
   shells: [],
   macros: [],
+  proxies: [],
   macroRuns: {},
   prompts: [],
   dialog: null,

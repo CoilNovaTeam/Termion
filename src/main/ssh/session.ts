@@ -15,6 +15,7 @@
 
 import { promises as fs } from 'node:fs'
 import net from 'node:net'
+import type { Duplex } from 'node:stream'
 import {
   Client,
   type AnyAuthMethod,
@@ -29,6 +30,7 @@ import { ConnectError, describeError } from './errors'
 import { describeHostKey, keyTypeLabel, preferredHostKeyOrder, type HostKeyInfo } from './hostkey'
 import { defaultKeyPaths, describeKeyProblem, displayPath, expandHome, parsePrivateKey } from './keys'
 import type { OpenSshVerdict } from './opensshKnownHosts'
+import type { RouteHandle, RouteOpener } from './route'
 import type { KnownKey } from '../store/knownHosts'
 
 export interface SshSecrets {
@@ -69,6 +71,8 @@ export interface SshDeps {
   /** Путь к ssh-agent или null, если агент не запущен. */
   findAgent(): string | null
   timeouts?: Partial<SshTimeouts>
+  /** Маршрут через прокси или другой сервер (для сессий с via). Нет — только напрямую. */
+  route?: RouteOpener
 }
 
 export const DEFAULT_TIMEOUTS: SshTimeouts = {
@@ -102,7 +106,10 @@ const stopAuth = false as unknown as AuthenticationType
 export class SshSession {
   private readonly t: SshTimeouts
   private client: Client | null = null
-  private sock: net.Socket | null = null
+  private sock: Duplex | null = null
+  /** Маршрут через прокси или другой сервер, пока подключение живо. */
+  private routeHandle: RouteHandle | null = null
+  private routeAbort: AbortController | null = null
   private stream: ClientChannel | null = null
   private state: ConnState | null = null
   private disposed = false
@@ -113,6 +120,8 @@ export class SshSession {
   private rows: number
   /** false — только вход, без оболочки (фоновое подключение для обзора серверов). */
   private readonly withShell: boolean
+  /** Сессии маршрута, начиная с этой (для промежуточных серверов — против петель). */
+  private readonly chain: readonly string[]
 
   // вывод и flow control
   private pending: Buffer[] = []
@@ -141,12 +150,13 @@ export class SshSession {
     readonly connId: string,
     private readonly session: SessionNode,
     private readonly deps: SshDeps,
-    size: { cols: number; rows: number; shell?: boolean }
+    size: { cols: number; rows: number; shell?: boolean; chain?: readonly string[] }
   ) {
     this.t = { ...DEFAULT_TIMEOUTS, ...deps.timeouts }
     this.cols = size.cols
     this.rows = size.rows
     this.withShell = size.shell !== false
+    this.chain = size.chain ?? [session.id]
   }
 
   get currentState(): ConnState {
@@ -166,6 +176,11 @@ export class SshSession {
     const { host, port, username } = this.session
     this.setState('connecting')
     this.notice('info', `Подключение к ${formatTarget(host, port)} как ${username}…`)
+    const route = this.deps.route
+    if (this.session.via && route) {
+      void this.startRouted(route)
+      return
+    }
     this.armWatchdog('connect')
     const sock = net.connect({ host, port })
     this.sock = sock
@@ -180,6 +195,39 @@ export class SshSession {
       // После передачи сокета в ssh2 ошибки приходят через клиент.
       if (!this.client) this.fail(err)
     })
+  }
+
+  /**
+   * Подключение по маршруту. У маршрута свои сроки (прокси, вход на промежуточный сервер
+   * с вопросами пользователю), поэтому свой сторожевой таймер включается уже на рукопожатии.
+   */
+  private async startRouted(route: RouteOpener): Promise<void> {
+    const abort = new AbortController()
+    this.routeAbort = abort
+    try {
+      const handle = await route(this.session, {
+        chain: this.chain,
+        prompt: (payload) => this.ask(payload),
+        notice: (level, text) => this.notice(level, text),
+        signal: abort.signal,
+        deps: this.deps
+      })
+      if (this.disposed || this.finished) {
+        handle.close()
+        return
+      }
+      this.routeHandle = handle
+      this.sock = handle.sock
+      handle.sock.once('error', (err: Error) => {
+        if (!this.client) this.fail(err)
+      })
+      this.armWatchdog('handshake')
+      this.startSsh(handle.sock)
+    } catch (err) {
+      this.fail(err)
+    } finally {
+      this.routeAbort = null
+    }
   }
 
   write(data: string | Buffer): void {
@@ -205,6 +253,7 @@ export class SshSession {
     if (this.disposed) return
     this.disposed = true
     this.clearWatchdog()
+    this.routeAbort?.abort()
     const client = this.client
     if (client) {
       try {
@@ -212,15 +261,25 @@ export class SshSession {
       } catch {
         // уже закрыт
       }
-      setTimeout(() => client.destroy(), 1500).unref()
+      setTimeout(() => {
+        client.destroy()
+        this.closeRoute()
+      }, 1500).unref()
     } else {
       this.sock?.destroy()
+      this.closeRoute()
     }
+  }
+
+  private closeRoute(): void {
+    const handle = this.routeHandle
+    this.routeHandle = null
+    handle?.close()
   }
 
   // ---------- подключение ----------
 
-  private startSsh(sock: net.Socket): void {
+  private startSsh(sock: Duplex): void {
     const { host, port, username } = this.session
     const client = new Client()
     this.client = client
@@ -591,6 +650,7 @@ export class SshSession {
 
   private onClose(): void {
     this.clearWatchdog()
+    this.closeRoute()
     this.flush()
     if (this.disposed || this.finished) return
     if (!this.ready) {
@@ -620,9 +680,13 @@ export class SshSession {
       } catch {
         // уже закрыт
       }
-      setTimeout(() => client.destroy(), 1000).unref()
+      setTimeout(() => {
+        client.destroy()
+        this.closeRoute()
+      }, 1000).unref()
     } else {
       this.sock?.destroy()
+      this.closeRoute()
     }
   }
 

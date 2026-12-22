@@ -150,6 +150,8 @@ export function paletteItems(s: AppState): PaletteItem[] {
   act('new-folder', 'folderPlus', 'Новая папка', () => openDialog({ type: 'folder', editId: null, parentId: null }))
   if (s.shells.length) act('local', 'term', 'Терминал компьютера', () => openLocal(), 'Ctrl+Shift+T')
   act('new-macro', 'bolt', 'Новый макрос', () => openDialog({ type: 'macro', editId: null }))
+  act('proxies', 'globe', 'Прокси', () => openDialog({ type: 'proxies' }), undefined, 'для серверов, к которым не подключиться напрямую')
+  if (s.tree.length) act('proxy-create', 'globe', 'Создать прокси на сервере…', () => openDialog({ type: 'proxy-create', sessionId: null }))
   if (s.settings.dashboard.enabled && s.tree.length) act('dashboard', 'grid', 'Обзор серверов', showDashboard)
   act('settings', 'gear', 'Настройки', () => openDialog({ type: 'settings' }), 'Ctrl+,')
   act('hotkeys', 'keyboard', 'Горячие клавиши', () => openDialog({ type: 'hotkeys' }), 'F1')

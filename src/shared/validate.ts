@@ -11,12 +11,16 @@ import type {
   LayoutId,
   Macro,
   MacroScope,
+  ManagedProxy,
+  ProxyDef,
+  ProxyKind,
   ServerMark,
   SessionNode,
   Settings,
   TerminalFont,
   ThemeChoice,
   ThemeId,
+  SessionRoute,
   TreeNode,
   Tunnel,
   TunnelKind
@@ -38,11 +42,20 @@ export const LIMITS = {
   /** Туннелей у одной сессии. */
   tunnels: 20,
   /** Мест в области макроса (папок и сессий). */
-  scopeItems: 200
+  scopeItems: 200,
+  /** Прокси в списке. */
+  proxies: 100,
+  /** Логин и пароль прокси: в SOCKS5 на каждый не больше 255 байт. */
+  proxySecret: 255,
+  /** Сколько серверов может стоять в маршруте друг за другом. */
+  routeHops: 4
 } as const
 
 export const SERVER_MARKS: readonly ServerMark[] = ['prod', 'test', 'dev']
 const TUNNEL_KINDS: readonly TunnelKind[] = ['local', 'remote', 'socks']
+export const PROXY_KINDS: readonly ProxyKind[] = ['socks5', 'http']
+/** Имя службы прокси Termion на сервере: только такие Termion создаёт и удаляет. */
+export const PROXY_UNIT_RE = /^termion-proxy-[a-z0-9-]{1,40}$/
 
 export const MACRO_DELAYS = [0, 300, 500, 1000, 2000, 5000] as const
 
@@ -169,6 +182,12 @@ export function checkSession(raw: unknown): SessionNode | string {
   const session: SessionNode = { type: 'session', id: raw.id, name, host, port, username, auth, keyPath }
   if (isValidId(raw.onConnect)) session.onConnect = raw.onConnect
   if (raw.mark === 'none' || SERVER_MARKS.includes(raw.mark as ServerMark)) session.mark = raw.mark as ServerMark | 'none'
+  if (raw.via !== undefined && raw.via !== null) {
+    const via = checkRoute(raw.via)
+    if (!via) return 'некорректный маршрут'
+    if (via.type === 'jump' && via.sessionId === raw.id) return 'сессия не может подключаться через саму себя'
+    session.via = via
+  }
   if (raw.tunnels !== undefined) {
     if (!Array.isArray(raw.tunnels) || raw.tunnels.length > LIMITS.tunnels) return 'некорректный список туннелей'
     const tunnels: Tunnel[] = []
@@ -183,6 +202,85 @@ export function checkSession(raw: unknown): SessionNode | string {
     if (tunnels.length) session.tunnels = tunnels
   }
   return session
+}
+
+/** Маршрут сессии: через прокси или через другой сервер. */
+export function checkRoute(raw: unknown): SessionRoute | null {
+  if (!isObject(raw)) return null
+  if (raw.type === 'proxy' && isValidId(raw.proxyId)) return { type: 'proxy', proxyId: raw.proxyId }
+  if (raw.type === 'jump' && isValidId(raw.sessionId)) return { type: 'jump', sessionId: raw.sessionId }
+  return null
+}
+
+const utf8Length = (v: string): number => new TextEncoder().encode(v).length
+
+/** Логин прокси: без пробелов и двоеточия (оно разделяет логин и пароль в HTTP). */
+export function normalizeProxyUser(v: unknown): string | null {
+  if (v === undefined || v === null) return ''
+  if (typeof v !== 'string') return null
+  const user = v.trim()
+  if (!user) return ''
+  if (utf8Length(user) > LIMITS.proxySecret || /[\s:]/.test(user) || CONTROL_RE.test(user)) return null
+  return user
+}
+
+export function proxyPasswordProblem(v: string): string | null {
+  if (!v) return 'Введите пароль'
+  if (utf8Length(v) > LIMITS.proxySecret) return 'Слишком длинный пароль'
+  if (CONTROL_RE.test(v)) return 'В пароле есть недопустимые символы'
+  return null
+}
+
+function checkManaged(raw: unknown): ManagedProxy | null {
+  if (!isObject(raw) || !isValidId(raw.sessionId) || typeof raw.unit !== 'string' || !PROXY_UNIT_RE.test(raw.unit)) return null
+  const firewall = raw.firewall === 'ufw' || raw.firewall === 'firewalld' ? raw.firewall : null
+  const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : 0
+  return { sessionId: raw.sessionId, unit: raw.unit, firewall, createdAt }
+}
+
+/** Прокси из списка: нормализованная копия или текст ошибки. */
+export function checkProxy(raw: unknown): ProxyDef | string {
+  if (!isObject(raw)) return 'запись повреждена'
+  if (!isValidId(raw.id)) return 'некорректный идентификатор'
+  const name = normalizeName(raw.name)
+  if (!name) return 'некорректное название'
+  const kind = PROXY_KINDS.includes(raw.kind as ProxyKind) ? (raw.kind as ProxyKind) : null
+  if (!kind) return 'неизвестный вид прокси'
+  const host = normalizeHost(raw.host)
+  if (!host) return 'некорректный адрес'
+  const port = normalizePort(raw.port)
+  if (!port) return 'некорректный порт'
+  const username = normalizeProxyUser(raw.username)
+  if (username === null) return 'некорректный логин'
+  const managed = raw.managed === undefined || raw.managed === null ? null : checkManaged(raw.managed)
+  if (raw.managed && !managed) return 'повреждены сведения о прокси на сервере'
+  return { id: raw.id, name, kind, host, port, username, managed }
+}
+
+export function checkProxies(raw: unknown, strict: boolean): { proxies: ProxyDef[]; dropped: string[] } {
+  if (!Array.isArray(raw)) {
+    if (strict) throw new ValidationError('Список прокси должен быть массивом.')
+    return { proxies: [], dropped: ['список прокси повреждён'] }
+  }
+  if (raw.length > LIMITS.proxies) {
+    if (strict) throw new ValidationError(`Не больше ${LIMITS.proxies} прокси.`)
+    raw = raw.slice(0, LIMITS.proxies)
+  }
+  const proxies: ProxyDef[] = []
+  const dropped: string[] = []
+  const ids = new Set<string>()
+  for (const item of raw as unknown[]) {
+    const proxy = checkProxy(item)
+    const problem = typeof proxy === 'string' ? proxy : ids.has(proxy.id) ? 'повтор идентификатора' : null
+    if (problem || typeof proxy === 'string') {
+      if (strict) throw new ValidationError(`Прокси: ${problem}.`)
+      dropped.push(`прокси пропущен: ${problem}`)
+      continue
+    }
+    ids.add(proxy.id)
+    proxies.push(proxy)
+  }
+  return { proxies, dropped }
 }
 
 /** Туннель сессии: порт, который слушать, и куда вести. */

@@ -33,6 +33,11 @@ jobs:
           node-version: 24
           cache: npm
 
+      # Тесты прокси Termion запускают его настоящий скрипт на Python.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Версия в теге совпадает с package.json
         run: |
           version=$(node -p "require('./package.json').version")

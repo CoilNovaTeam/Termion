@@ -25,7 +25,16 @@ export interface SessionNode {
   mark?: ServerMark | 'none'
   /** Туннели (проброс портов), которые можно включить одной кнопкой. */
   tunnels?: Tunnel[]
+  /** Как добираться до сервера. Не задано — напрямую. */
+  via?: SessionRoute
 }
+
+/**
+ * Маршрут до сервера, к которому не подключиться напрямую:
+ * proxy — через прокси SOCKS5 или HTTP из списка прокси;
+ * jump — через другой сервер из списка сессий: Termion входит на него, а оттуда идёт к нужному.
+ */
+export type SessionRoute = { type: 'proxy'; proxyId: string } | { type: 'jump'; sessionId: string }
 
 export interface FolderNode {
   type: 'folder'
@@ -71,6 +80,96 @@ export interface TunnelStatus {
   error?: string
   /** Сколько соединений идёт через туннель сейчас. */
   open: number
+}
+
+// ---------- прокси ----------
+
+export type ProxyKind = 'socks5' | 'http'
+
+/** Прокси Termion, поставленный на сервер одной из сессий: его можно проверить и удалить с сервера. */
+export interface ManagedProxy {
+  /** Сессия сервера, на котором стоит прокси. */
+  sessionId: string
+  /** Служба systemd на сервере: termion-proxy-<порт>. */
+  unit: string
+  /** Правило брандмауэра, которое добавил Termion (уберётся при удалении). */
+  firewall: 'ufw' | 'firewalld' | null
+  createdAt: number
+}
+
+export interface ProxyDef {
+  id: string
+  name: string
+  /** Прокси Termion понимает оба вида; Termion подключается к нему как к SOCKS5. */
+  kind: ProxyKind
+  host: string
+  port: number
+  /** Пусто — прокси без входа. Пароль хранится в secrets.json зашифрованным. */
+  username: string
+  managed: ManagedProxy | null
+}
+
+/** Черновик прокси для проверки из окна: пароль либо новый, либо сохранённый у прокси id. */
+export interface ProxyDraft {
+  id: string | null
+  kind: ProxyKind
+  host: string
+  port: number
+  username: string
+  /** null — взять сохранённый пароль прокси id. */
+  password: string | null
+}
+
+/** Прокси в окне: описание и есть ли у него сохранённый пароль (сам пароль окно получает только по просьбе). */
+export interface ProxyItem extends ProxyDef {
+  hasPassword: boolean
+}
+
+/** Добавить или изменить прокси из окна. У прокси на сервере порт и сведения о службе не меняются. */
+export interface ProxySaveRequest extends ProxyDraft {
+  name: string
+}
+
+export interface ProxyCheckResult {
+  ok: boolean
+  /** Что проверили: вход на прокси или путь до сервера сессии. */
+  text: string
+  /** Время до ответа прокси, мс. */
+  ms: number | null
+  code?: 'unreachable' | 'auth' | 'target' | 'protocol' | 'timeout' | 'cancelled'
+}
+
+export interface ProxyCreateRequest {
+  jobId: string
+  sessionId: string
+  name: string
+  port: number
+  username: string
+  password: string
+  /** Пароль sudo, если вход не под root и sudo его спрашивает. */
+  sudoPassword?: string
+}
+
+export type ProxyStepId = 'connect' | 'check' | 'install' | 'start' | 'verify'
+
+export interface ProxyProgress {
+  jobId: string
+  step: ProxyStepId
+  state: 'active' | 'done' | 'error' | 'warn'
+  /** Подробности шага: «Ubuntu 22.04, Python 3.10». */
+  text?: string
+}
+
+/** Чего не хватило при создании прокси на сервере — окно покажет, что сделать. */
+export type ProxyCreateProblem = 'sudo-password' | 'sudo-wrong' | 'no-sudo' | 'no-python' | 'no-systemd' | 'port-busy' | 'failed'
+
+export interface ProxyCreateResult {
+  proxy: ProxyItem | null
+  problem: ProxyCreateProblem | null
+  /** Понятное объяснение проблемы или предупреждение при успехе (порт закрыт снаружи). */
+  message: string | null
+  /** Последние строки вывода с сервера — для «Подробностей». */
+  log: string
 }
 
 export interface SshTunnelEvent {

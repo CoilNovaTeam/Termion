@@ -11,13 +11,16 @@ import { registerIpc } from './ipc'
 import { initLog, log } from './log'
 import { MonitorHistory } from './monitor/history'
 import { MonitorHub } from './monitor/hub'
+import { ProxyService } from './proxy/service'
 import { DRAG_SCHEME, DragOutService } from './ssh/dragOut'
 import { ConnectionManager } from './ssh/manager'
+import { createRouter } from './ssh/route'
 import { checkOpenSshKnownHosts } from './ssh/opensshKnownHosts'
 import type { LoadResult } from './store/jsonFile'
 import { KnownHostsStore } from './store/knownHosts'
 import { SecretsStore, type Cipher } from './store/secrets'
 import { MacrosStore } from './store/macros'
+import { ProxiesStore } from './store/proxies'
 import { SessionsStore } from './store/sessions'
 import { SettingsStore } from './store/settings'
 import { UsageStore } from './store/usage'
@@ -128,6 +131,7 @@ async function bootstrap(): Promise<void> {
   const notices: string[] = []
   const sessions = new SessionsStore(dataDir)
   const macros = new MacrosStore(dataDir)
+  const proxies = new ProxiesStore(dataDir)
   const settings = new SettingsStore(dataDir)
   const knownHosts = new KnownHostsStore(dataDir)
   const secrets = new SecretsStore(dataDir, cipher, (m) => log.warn(m))
@@ -137,6 +141,7 @@ async function bootstrap(): Promise<void> {
   await Promise.all([
     loadStore('сессий', () => sessions.load(), notices),
     loadStore('макросов', () => macros.load(), notices),
+    loadStore('прокси', () => proxies.load(), notices),
     loadStore('настроек', () => settings.load(), notices),
     loadStore('ключей серверов', () => knownHosts.load(), notices),
     loadStore('паролей', () => secrets.load(), notices),
@@ -152,7 +157,13 @@ async function bootstrap(): Promise<void> {
     knownHosts,
     checkOpenSsh: (host: string, port: number, keyType: string, key: string) => checkOpenSshKnownHosts(homeDir, host, port, keyType, key),
     homeDir,
-    findAgent
+    findAgent,
+    // Серверы, к которым не подключиться напрямую: через прокси или через другой сервер.
+    route: createRouter({
+      findSession: (id) => sessions.find(id),
+      findProxy: (id) => proxies.find(id),
+      proxyPassword: (id) => secrets.getProxyPassword(id)
+    })
   }
   const exists = (id: string) => !!sessions.find(id)
   history.retain(exists)
@@ -175,6 +186,7 @@ async function bootstrap(): Promise<void> {
     }
   })
   const hub = monitor
+  const proxyService = new ProxyService({ proxies, secrets, findSession: (id) => sessions.find(id), manager })
 
   const dragOut = new DragOutService({
     resolve: (owner, connId) => ({ fs: manager.remoteFs(owner, connId), transfers: manager.transfers(owner, connId) })
@@ -185,6 +197,7 @@ async function bootstrap(): Promise<void> {
     Promise.allSettled([
       sessions.flush(),
       macros.flush(),
+      proxies.flush(),
       settings.flush(),
       knownHosts.flush(),
       secrets.flush(),
@@ -218,7 +231,8 @@ async function bootstrap(): Promise<void> {
     dragOut,
     monitor: hub,
     history,
-    usage
+    usage,
+    proxies: proxyService
   })
 
   const win = createMainWindow({

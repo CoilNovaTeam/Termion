@@ -3,10 +3,13 @@
 // временной папки на диске (её корень — «/» сервера, домашняя папка — /home/tester)
 // и проброс портов в обе стороны (direct-tcpip и tcpip-forward) — только на 127.0.0.1.
 
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
+import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import ssh2 from 'ssh2'
 import type { Attributes, Connection, ParsedKey, ServerChannel, SFTPWrapper } from 'ssh2'
 
@@ -38,6 +41,20 @@ export interface TestServerOptions {
   denyChown?: boolean
   /** Чем этот «Linux» отличается от стандартного (для нескольких разных серверов в одном тесте). */
   fakeLinux?: FakeLinux
+  /**
+   * «Сервер», на который можно поставить прокси Termion: понимает id -u, sudo и скрипты
+   * установки и удаления, а сам прокси запускает настоящий (termion-proxy.py) на 127.0.0.1.
+   */
+  proxyHost?: FakeProxyHost
+}
+
+export interface FakeProxyHost {
+  /** uid пользователя: 0 — root (по умолчанию). */
+  uid?: number
+  /** Пароль sudo; undefined — sudo без пароля, null — sudo нет. */
+  sudoPassword?: string | null
+  /** Чего на сервере нет. */
+  missing?: 'python' | 'systemd'
 }
 
 export interface FakeLinux {
@@ -56,6 +73,10 @@ export interface TestServer {
   lines: string[]
   /** Сколько раз к серверу подключались (TCP), за всё время. */
   accepted: number
+  /** Команды exec и текст, пришедший им на stdin (для proxyHost). */
+  execs: Array<{ command: string; stdin: string }>
+  /** Запущенные прокси Termion: служба → порт на 127.0.0.1. */
+  proxies: Map<string, PyProxy>
   /** Путь на диске для пути сервера (только при sftpRoot). */
   real(path: string): string
   close(): Promise<void>
@@ -89,6 +110,154 @@ export function generateKey(passphrase?: string): { private: string; public: str
 }
 
 const sameBuffer = (a: Buffer, b: Buffer) => a.length === b.length && timingSafeEqual(a, b)
+
+// ---------- прокси Termion (termion-proxy.py) ----------
+// Здесь, а не в pyProxy.ts: этот файл запускается и прямо в node (scripts/e2e.mjs), без сборщика.
+
+export const PROXY_SCRIPT = fileURLToPath(new URL('../../src/main/proxy/termion-proxy.py', import.meta.url))
+// Те же пометки, что в src/main/proxy/provision.ts (сверяются в tests/proxy.test.ts).
+export const FAKE_INSTALL_MARK = '# termion-proxy install'
+export const FAKE_REMOVE_MARK = '# termion-proxy remove'
+export const FAKE_SUDO_CHECK = "sudo -k -S -p '' -v"
+export const FAKE_SUDO_RUN = "sudo -k -S -p '' sh -s"
+
+let foundPython: string | null | undefined
+
+/** Команда Python 3 или null. */
+export function findPython(): string | null {
+  if (foundPython !== undefined) return foundPython
+  foundPython = null
+  for (const cmd of ['python3', 'python']) {
+    const r = spawnSync(cmd, ['-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+    if (r.status === 0 && r.stdout.trim() === '3') {
+      foundPython = cmd
+      break
+    }
+  }
+  return foundPython
+}
+
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const port = (srv.address() as net.AddressInfo).port
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+export interface PyProxy {
+  port: number
+  process: ChildProcess
+  /** Что прокси писал в stderr. */
+  log(): string
+  stop(): Promise<void>
+}
+
+/** Запустить прокси с готовым текстом настроек (как он лежит на сервере). host всегда 127.0.0.1. */
+export async function startPyProxyWithConfig(config: string, python = findPython()): Promise<PyProxy> {
+  if (!python) throw new Error('Нет Python 3')
+  const parsed = JSON.parse(config) as Record<string, unknown>
+  // Только на 127.0.0.1: тестам не нужен открытый в сеть порт (и брандмауэр Windows не спросит).
+  parsed.host = '127.0.0.1'
+  const dir = fs.mkdtempSync(join(tmpdir(), 'termion-pyproxy-'))
+  const file = join(dir, 'config.json')
+  fs.writeFileSync(file, JSON.stringify(parsed))
+  const child = spawn(python, [PROXY_SCRIPT, file], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
+  let stderr = ''
+  child.stderr?.on('data', (d: Buffer) => (stderr += d.toString('utf8')))
+  const cleanup = () => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // не страшно
+    }
+  }
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Прокси не запустился: ${stderr}`)), 15_000)
+      child.stderr?.on('data', () => {
+        if (!/listening on port/.test(stderr)) return
+        clearTimeout(timer)
+        resolve()
+      })
+      child.once('exit', (code) => {
+        clearTimeout(timer)
+        reject(new Error(`Прокси завершился (${code}): ${stderr}`))
+      })
+    })
+  } catch (err) {
+    child.kill()
+    cleanup()
+    throw err
+  }
+  return {
+    port: Number(parsed.port),
+    process: child,
+    log: () => stderr,
+    stop: () =>
+      new Promise<void>((resolve) => {
+        const done = () => {
+          cleanup()
+          resolve()
+        }
+        if (child.exitCode !== null || child.signalCode !== null) return done()
+        child.once('exit', done)
+        child.kill()
+      })
+  }
+}
+
+/** Ответ «сервера» на скрипт установки прокси Termion: те же строки @@, что пишет настоящий. */
+async function fakeProxyInstall(script: string, host: FakeProxyHost, root: boolean, proxies: Map<string, PyProxy>): Promise<string> {
+  const out = ['@@STEP check']
+  const finish = (fail?: string) => (fail ? [...out, `@@FAIL ${fail}`] : out).join('\n') + '\n'
+  if (!root) return finish('not-root')
+  out.push('@@INFO os=Ubuntu 24.04.1 LTS')
+  if (host.missing === 'python') return finish('no-python')
+  out.push('@@INFO python=3.12.3')
+  if (host.missing === 'systemd') return finish('no-systemd')
+  const unit = /^UNIT=(\S+)$/m.exec(script)?.[1]
+  const conf = /<<'(TERMION_CONF\w*)'\n([\s\S]*?)\n\1\n/.exec(script)?.[2]
+  if (!unit || !conf) return finish('failed')
+  if (proxies.has(unit)) return finish('port-busy')
+  out.push('@@STEP install', '@@STEP start')
+  try {
+    proxies.set(unit, await startPyProxyWithConfig(conf))
+  } catch (err) {
+    out.push(...String((err as Error).message).split('\n').map((l) => `@@LOG ${l}`))
+    return finish('start')
+  }
+  out.push('@@INFO firewall=none', '@@DONE')
+  return finish()
+}
+
+async function fakeProxyRemove(script: string, root: boolean, proxies: Map<string, PyProxy>): Promise<string> {
+  if (!root) return '@@FAIL not-root\n'
+  const unit = /^UNIT=(\S+)$/m.exec(script)?.[1]
+  const proxy = unit ? proxies.get(unit) : undefined
+  if (unit) proxies.delete(unit)
+  await proxy?.stop()
+  return '@@STEP remove\n@@DONE\n'
+}
+
+/** Команды, которыми Termion узнаёт права на «сервере» с proxyHost. null — не такая команда. */
+function fakePrivilegeCommand(command: string, stdin: string, host: FakeProxyHost): { code: number; out: string } | null {
+  const uid = host.uid ?? 0
+  if (command === 'id -u') return { code: 0, out: `${uid}\n` }
+  if (command === "sh -c 'command -v sudo'") return host.sudoPassword === null ? { code: 1, out: '' } : { code: 0, out: '/usr/bin/sudo\n' }
+  if (command === 'sudo -n true') {
+    if (host.sudoPassword === null) return { code: 127, out: 'sh: 1: sudo: not found\n' }
+    return host.sudoPassword === undefined ? { code: 0, out: '' } : { code: 1, out: 'sudo: a password is required\n' }
+  }
+  if (command === FAKE_SUDO_CHECK) {
+    const line = stdin.split('\n')[0]
+    return host.sudoPassword && line === host.sudoPassword ? { code: 0, out: '' } : { code: 1, out: 'Sorry, try again.\nsudo: 1 incorrect password attempt\n' }
+  }
+  return null
+}
 
 // ---------- «Linux» для сбора сведений о сервере ----------
 // Ответ «Linux-сервера» на скрипт сбора сведений (src/main/ssh/serverStats.ts).
@@ -570,6 +739,8 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
     sizes: [],
     lines: [],
     accepted: 0,
+    execs: [],
+    proxies: new Map(),
     real: (path) => {
       if (!root) throw new Error('SFTP не включён')
       return join(root, ...posix.normalize('/' + path).split('/').filter(Boolean))
@@ -620,28 +791,56 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
           acceptWc?.()
         })
         session.on('shell', (acceptShell) => runShell(acceptShell(), state, () => size, !!root))
-        // Сбор сведений о сервере: `sh -s`, скрипт приходит через stdin.
+        // Сбор сведений о сервере: `sh -s`, скрипт приходит через stdin. С proxyHost — ещё
+        // команды получения прав и скрипты установки и удаления прокси Termion.
         session.on('exec', (acceptExec, rejectExec, info) => {
-          if (opts.denyExec || info.command !== 'sh -s') return rejectExec?.()
+          const command = info.command
+          const host = opts.proxyHost
+          const runner =
+            command === 'sh -s' ? 'sh' : host && command === 'sudo -n sh -s' ? 'sudo' : host && command === FAKE_SUDO_RUN ? 'sudo-pw' : null
+          const privilegeCommand = host && !runner ? command : null
+          if (opts.denyExec || (!runner && !privilegeCommand)) return rejectExec?.()
           const stream = acceptExec()
           const chunks: Buffer[] = []
           stream.on('data', (d: Buffer) => chunks.push(d))
           stream.on('end', () => {
-            const script = Buffer.concat(chunks).toString('utf8')
-            const output = fakeLinuxOutput(script, opts.fakeLinux)
-            const reply = () => {
+            const stdin = Buffer.concat(chunks).toString('utf8')
+            if (host) state.execs.push({ command, stdin })
+            const reply = (output: string, code = 0) => {
               try {
                 stream.write(output)
-                stream.exit(0)
+                stream.exit(code)
                 stream.end()
               } catch {
                 // клиент уже отключился
               }
             }
+            if (host && privilegeCommand) {
+              const res = fakePrivilegeCommand(privilegeCommand, stdin, host)
+              return res ? reply(res.out, res.code) : reply(`sh: 1: ${privilegeCommand.split(' ')[0]}: not found\n`, 127)
+            }
+            let script = stdin
+            let root = runner !== 'sh' || (host?.uid ?? 0) === 0
+            if (host && runner === 'sudo' && host.sudoPassword !== undefined) return reply('sudo: a password is required\n', 1)
+            if (host && runner === 'sudo-pw') {
+              const nl = stdin.indexOf('\n')
+              if (!host.sudoPassword || stdin.slice(0, nl) !== host.sudoPassword) return reply('Sorry, try again.\nsudo: 1 incorrect password attempt\n', 1)
+              script = stdin.slice(nl + 1)
+              root = true
+            }
+            if (host && script.startsWith(FAKE_INSTALL_MARK)) {
+              void fakeProxyInstall(script, host, root, state.proxies).then((out) => reply(out))
+              return
+            }
+            if (host && script.startsWith(FAKE_REMOVE_MARK)) {
+              void fakeProxyRemove(script, root, state.proxies).then((out) => reply(out))
+              return
+            }
+            const output = fakeLinuxOutput(script, opts.fakeLinux)
             // Как настоящий sh: «sleep 0.5» в скрипте — ответ через полсекунды. Иначе вторые показания
             // (они на 0,5 с «впереди») оказались бы в будущем, и следующий замер шёл бы назад во времени.
-            if (/^sleep /m.test(script)) setTimeout(reply, 500)
-            else reply()
+            if (/^sleep /m.test(script)) setTimeout(() => reply(output), 500)
+            else reply(output)
           })
         })
         session.on('sftp', (acceptSftp, rejectSftp) => {
@@ -654,10 +853,13 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
   state.port = (server.address() as { port: number }).port
-  state.close = () =>
-    new Promise<void>((resolve) => {
+  state.close = async () => {
+    await Promise.all([...state.proxies.values()].map((p) => p.stop()))
+    state.proxies.clear()
+    await new Promise<void>((resolve) => {
       for (const c of connections) c.end()
       server.close(() => resolve())
     })
+  }
   return state
 }

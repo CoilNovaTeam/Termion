@@ -40,6 +40,16 @@ export const IPC = {
   sshTunnelStop: 'ssh:tunnel-stop',
   sshTunnels: 'ssh:tunnels',
 
+  proxiesList: 'proxies:list',
+  proxySave: 'proxies:save',
+  proxyRemove: 'proxies:remove',
+  proxyReveal: 'proxies:reveal',
+  proxyCheck: 'proxies:check',
+  proxyCreate: 'proxies:create',
+  proxyUninstall: 'proxies:uninstall',
+  proxyCancel: 'proxies:cancel',
+  evProxyProgress: 'proxies:ev:progress',
+
   monitorWatch: 'monitor:watch',
   monitorSnapshot: 'monitor:snapshot',
   monitorRetry: 'monitor:retry',

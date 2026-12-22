@@ -1,9 +1,11 @@
 // Перевод технических ошибок сети и SSH в понятные сообщения.
 
+import { ProxyError } from '../net/proxyClient'
+
 export class ConnectError extends Error {
   constructor(
     message: string,
-    readonly kind: 'connect-timeout' | 'handshake-timeout' | 'cancelled' | 'hostkey-rejected' | 'no-methods' | 'needs-input'
+    readonly kind: 'connect-timeout' | 'handshake-timeout' | 'cancelled' | 'hostkey-rejected' | 'no-methods' | 'needs-input' | 'route'
   ) {
     super(message)
     this.name = 'ConnectError'
@@ -14,7 +16,7 @@ const errCode = (err: unknown): string =>
   typeof err === 'object' && err !== null && 'code' in err ? String((err as { code: unknown }).code) : ''
 
 export function describeError(err: unknown, host: string, port: number): string {
-  if (err instanceof ConnectError) return err.message
+  if (err instanceof ConnectError || err instanceof ProxyError) return err.message
   const code = errCode(err)
   const message = err instanceof Error ? err.message : String(err)
   const target = `${host}:${port}`

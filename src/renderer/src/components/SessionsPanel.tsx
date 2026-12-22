@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import { MARK_LABELS, markMap } from '@shared/marks'
-import { countSessions, flatten, isInside, locate, type FlatRow } from '@shared/tree'
+import { countSessions, findSession, flatten, isInside, locate, type FlatRow } from '@shared/tree'
+import type { SessionNode } from '@shared/types'
 import { currentFolderId } from '../hooks/useShortcuts'
 import {
   askDelete,
@@ -17,6 +18,7 @@ import {
 } from '../store/actions'
 import { getState, isTerminal, useApp, type TerminalTab } from '../store/app'
 import { isOnDashboard, toggleDashboard } from '../store/dashboard'
+import { routeLabel } from '../store/proxies'
 import { Icon } from './Icon'
 
 type DropPos = 'before' | 'after' | 'inside'
@@ -51,6 +53,7 @@ export function SessionsPanel() {
   const filter = useApp((s) => s.filter)
   const selectedId = useApp((s) => s.selectedId)
   const tabs = useApp((s) => s.tabs)
+  const proxies = useApp((s) => s.proxies)
   const focusToken = useApp((s) => s.searchFocusToken)
 
   const rows = useMemo(() => flatten(tree, filter), [tree, filter])
@@ -58,6 +61,9 @@ export function SessionsPanel() {
   const live = useMemo(() => new Set(tabs.filter((t): t is TerminalTab => isTerminal(t) && t.state === 'connected').map((t) => t.sessionId)), [tabs])
   const total = useMemo(() => countSessions(tree), [tree])
   const anyExpanded = useMemo(() => rows.some((r) => r.node.type === 'folder' && r.open), [rows])
+  // Маршрут ведёт к удалённому прокси или серверу — значок красный, подсказка объясняет.
+  const routeBroken = (n: SessionNode) =>
+    n.via?.type === 'proxy' ? !proxies.some((p) => p.id === (n.via as { proxyId: string }).proxyId) : n.via?.type === 'jump' ? !findSession(tree, n.via.sessionId) : false
 
   const searchRef = useRef<HTMLInputElement>(null)
   const treeRef = useRef<HTMLDivElement>(null)
@@ -159,6 +165,7 @@ export function SessionsPanel() {
         { label: 'Дублировать', icon: 'duplicate', onSelect: () => void duplicateSession(node.id) },
         { label: 'Копировать адрес', icon: 'copy', onSelect: () => copyText(`${node.username}@${node.host}`, 'Адрес скопирован') },
         { label: 'Туннели…', icon: 'tunnel', onSelect: () => openDialog({ type: 'tunnels', sessionId: node.id }) },
+        { label: 'Создать прокси на этом сервере…', icon: 'globe', onSelect: () => openDialog({ type: 'proxy-create', sessionId: node.id }) },
         { label: 'Новый макрос для сессии…', icon: 'bolt', onSelect: () => openDialog({ type: 'macro', editId: null, scope: { type: 'some', local: false, folders: [], sessions: [node.id] } }) },
         ...(getState().settings.dashboard.enabled
           ? [{ label: isOnDashboard(node.id) ? 'Убрать с обзора серверов' : 'Добавить на обзор серверов', icon: 'grid' as const, onSelect: () => toggleDashboard(node.id, true) }]
@@ -349,7 +356,7 @@ export function SessionsPanel() {
               style={{ '--d': row.depth } as CSSProperties}
               title={
                 n.type === 'session'
-                  ? `${mark ? `${MARK_LABELS[mark]} сервер · ` : ''}${n.username}@${n.host}:${n.port} — двойной клик, чтобы подключиться`
+                  ? `${mark ? `${MARK_LABELS[mark]} сервер · ` : ''}${n.username}@${n.host}:${n.port}${n.via ? ` · ${routeLabel(n, tree, proxies)}` : ''} — двойной клик, чтобы подключиться`
                   : mark && n.mark
                     ? `Метка папки: ${MARK_LABELS[mark].toLowerCase()}`
                     : undefined
@@ -369,6 +376,11 @@ export function SessionsPanel() {
                 {isLive && <i className="sdot" />}
               </span>
               <span className="rn">{highlight(n.name, filter)}</span>
+              {n.type === 'session' && n.via && (
+                <span className={`route-ic${routeBroken(n) ? ' broken' : ''}`} aria-label={routeLabel(n, tree, proxies) ?? undefined}>
+                  <Icon name={n.via.type === 'proxy' ? 'globe' : 'server'} size={12} />
+                </span>
+              )}
               {n.type === 'folder' ? (
                 <span className="cnt">{countSessions(n.children)}</span>
               ) : (

@@ -1,2 +1,4 @@
 # Скрипты для bash — всегда с LF: bash в Windows не понимает перевод строки CRLF.
 *.sh text eol=lf
+# Скрипт прокси уходит на Linux-сервер как есть — тоже только LF.
+*.py text eol=lf

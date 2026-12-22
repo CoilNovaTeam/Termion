@@ -6,7 +6,7 @@ interface ModalProps {
   title: string
   subtitle?: string
   icon?: IconName
-  tone?: 'default' | 'danger' | 'warning'
+  tone?: 'default' | 'danger' | 'warning' | 'success'
   width?: number
   onCancel: () => void
   /** Щелчок по затемнению закрывает окно (для вопросов от SSH — нет). */

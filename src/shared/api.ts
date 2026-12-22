@@ -10,6 +10,14 @@ import type {
   NotifyRequest,
   PromptRequest,
   PromptResponse,
+  ProxyCheckResult,
+  ProxyCreateProblem,
+  ProxyCreateRequest,
+  ProxyCreateResult,
+  ProxyDraft,
+  ProxyItem,
+  ProxyProgress,
+  ProxySaveRequest,
   ReadTextResult,
   RemoteEntry,
   SaveTextRequest,
@@ -116,6 +124,25 @@ export interface TermionApi {
     onInfo(cb: (e: SshInfoEvent) => void): Unsubscribe
     onPrompt(cb: (e: PromptRequest) => void): Unsubscribe
     onPromptCancel(cb: (promptId: string) => void): Unsubscribe
+  }
+  /** Прокси: свои и созданные Termion на серверах. Пароли хранятся в главном процессе. */
+  proxies: {
+    list(): Promise<ProxyItem[]>
+    /** Добавить (id: null) или изменить. password: null — оставить сохранённый. */
+    save(req: ProxySaveRequest): Promise<ProxyItem>
+    /** Убрать из списка (с сервера прокси не удаляется). */
+    remove(id: string): Promise<void>
+    /** Сохранённый пароль прокси — только по явной просьбе пользователя. */
+    reveal(id: string): Promise<string | null>
+    /** Проверить с этого компьютера: вход на прокси, а с sessionId — путь до сервера сессии. */
+    check(draft: ProxyDraft, sessionId?: string | null): Promise<ProxyCheckResult>
+    /** Поставить прокси Termion на сервер сессии. Ход работы — в onProgress. */
+    create(req: ProxyCreateRequest): Promise<ProxyCreateResult>
+    /** Удалить прокси Termion с сервера и из списка. */
+    uninstall(id: string, sudoPassword?: string): Promise<{ problem: ProxyCreateProblem | null; message: string | null }>
+    /** Отменить создание, пока идёт вход на сервер. */
+    cancel(jobId: string): void
+    onProgress(cb: (p: ProxyProgress) => void): Unsubscribe
   }
   /** Обзор серверов на стартовом экране. */
   monitor: {
