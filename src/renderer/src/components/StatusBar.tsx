@@ -4,7 +4,7 @@ import { findSession } from '@shared/tree'
 import type { EolId, LocalShell, TextEncodingId } from '@shared/types'
 import * as editors from '../editor/registry'
 import { openDialog, showMenu } from '../store/actions'
-import { isEditor, isLocal, isTerminal, useApp, type EditorTab, type TerminalTab } from '../store/app'
+import { isEditor, isLocal, isServices, isTerminal, isWeb, useApp, type EditorTab, type ServicesTab, type TerminalTab, type WebTab } from '../store/app'
 import { dashboardShown } from '../store/dashboard'
 import { setFormat } from '../store/editors'
 import { filesRootLabel } from './FilesPanel'
@@ -164,8 +164,25 @@ function RouteChip({ tab }: { tab: TerminalTab }) {
     if (via.type === 'proxy') return s.proxies.find((p) => p.id === via.proxyId)?.name ?? 'удалённый прокси'
     return findSession(s.tree, via.sessionId)?.name ?? 'удалённый сервер'
   })
+  const fallback = tab.state === 'connected' && !!tab.info?.fallback
+  if (fallback && !tab.via) {
+    return (
+      <span className="st st-fallback" title="Основной путь не сработал — подключились напрямую (запасной путь из настроек сессии)">
+        <Icon name="refresh" />
+        запасной путь: напрямую
+      </span>
+    )
+  }
   if (!tab.via || !label) return null
   const proxy = tab.via.type === 'proxy'
+  if (fallback) {
+    return (
+      <span className="st st-fallback" title="Основной путь не сработал — подключились запасным из настроек сессии">
+        <Icon name={proxy ? 'globe' : 'server'} />
+        запасной путь: через «{label}»
+      </span>
+    )
+  }
   return proxy ? (
     <button className="st st-btn" title="Подключение идёт через прокси — открыть список прокси" onClick={() => openDialog({ type: 'proxies' })}>
       <Icon name="globe" />
@@ -231,10 +248,76 @@ function TerminalStatus({ tab }: { tab: TerminalTab }) {
   )
 }
 
+/** Службы: чей сервер и есть ли подключение. */
+function ServicesStatus({ tab }: { tab: ServicesTab }) {
+  const owner = useApp((s) => s.tabs.find((t): t is TerminalTab => t.id === tab.ownerId && t.kind === 'terminal'))
+  const mark = useApp((s) => (owner ? nodeMark(s.tree, owner.sessionId) : null))
+  return (
+    <footer className="status">
+      {mark && (
+        <span className={`st st-mark mk-badge mk-${mark}`}>
+          <MarkDot mark={mark} />
+          {MARK_LABELS[mark]} сервер
+        </span>
+      )}
+      <span className="st">
+        <Icon name="stack" />
+        Службы и Docker
+      </span>
+      {owner && (
+        <>
+          <span className="st">
+            <i className={`st-dot ${dot(owner.state)}`} />
+            {STATE_TEXT[owner.state]}
+          </span>
+          <span className="st mono">
+            {owner.username}@{owner.host}:{owner.port}
+          </span>
+        </>
+      )}
+      <span className="st faint">Щелчок по строке — журнал · действия с правами администратора · список обновляется сам</span>
+    </footer>
+  )
+}
+
+/** Веб-панель: через какой сервер открыта страница и есть ли подключение. */
+function WebStatus({ tab }: { tab: WebTab }) {
+  const owner = useApp((s) => s.tabs.find((t): t is TerminalTab => t.id === tab.ownerId && t.kind === 'terminal'))
+  const mark = useApp((s) => (owner ? nodeMark(s.tree, owner.sessionId) : null))
+  return (
+    <footer className="status">
+      {mark && (
+        <span className={`st st-mark mk-badge mk-${mark}`}>
+          <MarkDot mark={mark} />
+          {MARK_LABELS[mark]} сервер
+        </span>
+      )}
+      <span className="st">
+        <Icon name="browser" />
+        Веб-панель
+      </span>
+      {owner && (
+        <>
+          <span className="st">
+            <i className={`st-dot ${dot(owner.state)}`} />
+            {STATE_TEXT[owner.state]}
+          </span>
+          <span className="st mono" title="Все запросы страницы идут через это подключение">
+            через {owner.username}@{owner.host}:{owner.port}
+          </span>
+        </>
+      )}
+      <span className="st faint">127.0.0.1 и localhost здесь — это сам сервер · Ctrl+Shift+F — найти на странице · Ctrl+колесо — масштаб</span>
+    </footer>
+  )
+}
+
 export function StatusBar() {
   const tab = useApp((s) => s.tabs.find((t) => t.id === s.activeTabId))
   const dashboard = useApp(dashboardShown)
   if (isEditor(tab)) return <EditorStatus tab={tab} />
+  if (isServices(tab)) return <ServicesStatus tab={tab} />
+  if (isWeb(tab)) return <WebStatus tab={tab} />
   if (isLocal(tab)) return <LocalStatus tab={tab} />
   if (isTerminal(tab)) return <TerminalStatus tab={tab} />
   if (dashboard) {

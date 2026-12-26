@@ -19,7 +19,7 @@ import {
   reconnect,
   showMenu
 } from '../store/actions'
-import { getState, isTerminal, setState, useApp, type EditorTab, type MenuEntry, type Tab, type TerminalTab } from '../store/app'
+import { getState, isServices, isTerminal, isWeb, setState, useApp, type EditorTab, type MenuEntry, type ServicesTab, type Tab, type TerminalTab, type WebTab } from '../store/app'
 import { loadFile, reloadFile, saveEditor, toggleWordWrap } from '../store/editors'
 import { dashboardShown, showDashboard } from '../store/dashboard'
 import { download, dropToTerminal, revealInTree, terminalDir } from '../store/files'
@@ -27,6 +27,10 @@ import { openServerPanel } from '../store/monitor'
 import { closeSplit, SPLIT_MAX, splitRect, splitShown, splitWith, toggleBroadcast, unsplit } from '../store/split'
 import * as terminals from '../terminal/registry'
 import { Dashboard } from './Dashboard'
+import { ServicesView } from './ServicesView'
+import { openServices, refreshServices } from '../store/services'
+import { webCommand } from '../store/web'
+import { WebView } from './WebView'
 import { Icon, Logo } from './Icon'
 import { MacrosBar } from './MacrosBar'
 import { newTabMenu, shellIcon } from './shells'
@@ -51,7 +55,7 @@ function TabsBar({ home }: { home: boolean }) {
   const marks = useMemo(() => markMap(tree), [tree])
   const badges = useApp((s) => s.badges)
   const split = useApp((s) => s.split)
-  const ownerTitle = (tab: EditorTab) => tabs.find((t) => t.id === tab.ownerId)?.title ?? ''
+  const ownerTitle = (tab: EditorTab | ServicesTab | WebTab) => tabs.find((t) => t.id === tab.ownerId)?.title ?? ''
   const markOf = (tab: Tab): ServerMark | undefined => (isTerminal(tab) && !tab.local ? marks.get(tab.sessionId) : undefined)
 
   /** «Показать рядом» и «Убрать из «рядом»» для вкладки-терминала. */
@@ -108,8 +112,32 @@ function TabsBar({ home }: { home: boolean }) {
             openServerPanel()
           }
         },
+        { label: 'Службы и Docker', icon: 'stack', disabled: tab.state !== 'connected', onSelect: () => openServices(tab.id) },
+        { label: 'Веб-панель…', icon: 'browser', onSelect: () => openDialog({ type: 'web', sessionId: tab.sessionId }) },
         { label: 'Туннели…', icon: 'tunnel', onSelect: () => openDialog({ type: 'tunnels', sessionId: tab.sessionId }) },
+        { label: 'Диагностика подключения…', icon: 'pulse', onSelect: () => openDialog({ type: 'diagnose', sessionId: tab.sessionId }) },
         ...splitItems(tab),
+        'separator',
+        ...closeItems(tab)
+      ])
+      return
+    }
+    if (isWeb(tab)) {
+      showMenu(e.clientX, e.clientY, [
+        { label: 'Обновить', icon: 'refresh', hint: 'F5', onSelect: () => webCommand(tab.id, 'reload') },
+        { label: 'Дублировать вкладку', icon: 'duplicate', hint: 'Ctrl+Shift+D', onSelect: () => duplicateTab(tab.id) },
+        { label: 'Копировать адрес', icon: 'copy', onSelect: () => copyText(tab.url, 'Адрес скопирован') },
+        { label: 'Другие страницы сервера…', icon: 'browser', onSelect: () => openDialog({ type: 'web', sessionId: tab.sessionId }) },
+        { label: 'Перейти к терминалу', icon: 'term', onSelect: () => activateTab(tab.ownerId) },
+        'separator',
+        ...closeItems(tab)
+      ])
+      return
+    }
+    if (isServices(tab)) {
+      showMenu(e.clientX, e.clientY, [
+        { label: 'Обновить', icon: 'refresh', hint: 'Ctrl+Shift+R', onSelect: () => refreshServices(tab.id) },
+        { label: 'Перейти к терминалу', icon: 'term', onSelect: () => activateTab(tab.ownerId) },
         'separator',
         ...closeItems(tab)
       ])
@@ -201,6 +229,30 @@ function TabsBar({ home }: { home: boolean }) {
           )
         }
         const owner = ownerTitle(tab)
+        if (isWeb(tab)) {
+          return (
+            <div key={tab.id} {...common} className={`tab is-web${active ? ' active' : ''}`} title={`${tab.title}\n${tab.url}\nчерез сервер «${owner}»`}>
+              <span className="tab-ic ft-blue">
+                <Icon name="browser" />
+                {tab.loading && <i className="busy" />}
+              </span>
+              <span className="tab-name">{tab.title}</span>
+              {severalServers && <span className="tab-sub">{owner}</span>}
+              {closeButton(tab, false)}
+            </div>
+          )
+        }
+        if (isServices(tab)) {
+          return (
+            <div key={tab.id} {...common} className={`tab is-svc${active ? ' active' : ''}`} title={`Службы и Docker сервера «${owner}»`}>
+              <span className="tab-ic ft-blue">
+                <Icon name="stack" />
+              </span>
+              <span className="tab-name">{tab.title}</span>
+              {closeButton(tab, false)}
+            </div>
+          )
+        }
         return (
           <div key={tab.id} {...common} className={`tab is-file${active ? ' active' : ''}`} title={`${tab.path}\nна ${owner}`}>
             <span className={`tab-ic ft-${fileTone(tab.title)}`}>
@@ -378,6 +430,20 @@ function TerminalView({ tab, visible, focused, mark, rect, broadcast }: Terminal
         </div>
       )}
       <div className="term-slot" ref={ref} />
+      {!tab.local && tab.state === 'failed' && (
+        <div className="term-fail" role="status">
+          <Icon name="warn" size={14} />
+          <span>Не удалось подключиться</span>
+          <button className="btn xs" onClick={() => reconnect(tabId)} title="Enter в терминале — то же самое">
+            <Icon name="refresh" />
+            Ещё раз
+          </button>
+          <button className="btn xs primary" onClick={() => openDialog({ type: 'diagnose', sessionId: tab.sessionId })}>
+            <Icon name="pulse" />
+            Диагностика
+          </button>
+        </div>
+      )}
       {search && <TermSearch tabId={tabId} />}
       {mark && <div className="term-frame" />}
       {dropping && (
@@ -548,6 +614,8 @@ export function Workspace() {
       {shown && <SplitBar count={shown.length} broadcast={broadcast} />}
       <div className={`pane${shown ? ' split' : ''}`}>
         {tabs.map((tab) => {
+          if (isServices(tab)) return <ServicesView key={tab.id} tab={tab} active={tab.id === activeTabId} />
+          if (isWeb(tab)) return <WebView key={tab.id} tab={tab} active={tab.id === activeTabId} />
           if (!isTerminal(tab)) return <EditorView key={tab.id} tab={tab} active={tab.id === activeTabId} />
           const at = shown ? shown.indexOf(tab.id) : -1
           return (

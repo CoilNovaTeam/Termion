@@ -3,7 +3,8 @@ import { THEME_IDS, THEMES, type ThemeDef } from '@shared/themes'
 import type { CursorStyle, LayoutId, Settings, TerminalFont, ThemeId } from '@shared/types'
 import { api } from '../../api'
 import { plural } from '../../format'
-import { closeDialog, updateSettings } from '../../store/actions'
+import { closeDialog, openDialog, updateSettings } from '../../store/actions'
+import { startImport } from '../../store/transfer'
 import { useApp } from '../../store/app'
 import { FONT_LABELS } from '../../terminal/themes'
 import { Icon, Logo } from '../Icon'
@@ -500,6 +501,23 @@ export function SettingsDialog() {
               onChange={(e) => updateSettings((s) => ({ ...s, editor: { ...s.editor, wordWrap: e.target.checked } }))}
             />
           </label>
+        </section>
+
+        <section>
+          <h4>Перенос на другой компьютер</h4>
+          <div className="transfer-row">
+            <p className="mtext">Сессии с папками, макросы, прокси, настройки и (по желанию) сохранённые пароли — в один файл, который открывается в Termion на другом компьютере.</p>
+            <div className="transfer-acts">
+              <button className="btn sm" onClick={() => openDialog({ type: 'export' })}>
+                <Icon name="upload" />
+                Выгрузить в файл…
+              </button>
+              <button className="btn sm" onClick={() => void startImport()}>
+                <Icon name="download" />
+                Загрузить из файла…
+              </button>
+            </div>
+          </div>
         </section>
 
         {info && (

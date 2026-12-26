@@ -2,6 +2,7 @@
 // Все данные из окна проверяются здесь; пароли прокси хранятся в secrets.json.
 
 import type {
+  ProxyChangeResult,
   ProxyCheckResult,
   ProxyCreateProblem,
   ProxyCreateResult,
@@ -22,13 +23,14 @@ import {
   normalizeName,
   normalizePort,
   normalizeProxyUser,
+  managedProxyPasswordProblem,
   proxyPasswordProblem
 } from '@shared/validate'
 import { ProxyError, formatAddress, probeProxy } from '../net/proxyClient'
 import type { ConnectionManager, Owner } from '../ssh/manager'
 import type { ProxiesStore } from '../store/proxies'
 import type { SecretsStore } from '../store/secrets'
-import { installScript, obtainPrivilege, proxyConfig, proxyUnitName, removeScript, runInstall, runRemove } from './provision'
+import { changeScript, installScript, obtainPrivilege, proxyConfig, proxyUnitName, removeScript, runChange, runInstall, runRemove } from './provision'
 
 export interface ProxyServiceDeps {
   proxies: ProxiesStore
@@ -85,7 +87,7 @@ export class ProxyService {
     const username = normalizeProxyUser(r.username)
     if (!username) throw new Error('Введите логин прокси (без пробелов и двоеточия).')
     const password = typeof r.password === 'string' ? r.password : ''
-    const bad = proxyPasswordProblem(password)
+    const bad = managedProxyPasswordProblem(password)
     if (bad) throw new Error(bad)
     const sudoPassword = typeof r.sudoPassword === 'string' && r.sudoPassword.length <= LIMITS.passwordLength ? r.sudoPassword : undefined
     if (this.deps.proxies.list.length >= LIMITS.proxies) throw new Error(`Не больше ${LIMITS.proxies} прокси.`)
@@ -182,6 +184,49 @@ export class ProxyService {
     return result
   }
 
+  /**
+   * Сменить логин и пароль прокси Termion на сервере. На сервере перезапускается служба —
+   * подключения, которые сейчас идут через прокси, обрываются.
+   */
+  async changeLogin(owner: Owner, raw: unknown): Promise<ProxyChangeResult> {
+    const r = isRecord(raw) ? raw : {}
+    if (!isValidId(r.id)) throw new Error('Некорректный прокси.')
+    const proxy = this.deps.proxies.find(r.id)
+    if (!proxy) throw new Error('Прокси не найден.')
+    const managed = proxy.managed
+    if (!managed) throw new Error('Этот прокси добавлен вручную — логин и пароль меняются в окне прокси.')
+    const session = this.deps.findSession(managed.sessionId)
+    if (!session) throw new Error('Сессии сервера с этим прокси больше нет — сменить пароль на сервере не получится.')
+    const username = normalizeProxyUser(r.username)
+    if (!username) throw new Error('Введите логин прокси (без пробелов и двоеточия).')
+    const password = typeof r.password === 'string' ? r.password : ''
+    const bad = managedProxyPasswordProblem(password)
+    if (bad) throw new Error(bad)
+    if (!this.deps.secrets.canStore) throw new Error('Шифрование Windows недоступно — пароль прокси негде сохранить.')
+    const sudoPassword = typeof r.sudoPassword === 'string' && r.sudoPassword.length <= LIMITS.passwordLength ? r.sudoPassword : undefined
+
+    const result = await this.deps.manager.withServer(owner, session.id, async (client): Promise<ProxyChangeResult> => {
+      const priv = await obtainPrivilege(client, sudoPassword)
+      if (!priv.ok) return { proxy: null, problem: priv.problem, message: problemText(priv.problem, { user: session.username, port: proxy.port }) }
+      const done = await runChange(client, priv.privilege, changeScript({ unit: managed.unit, config: proxyConfig(proxy.port, username, password) }))
+      if (done.ok) return { proxy: null, problem: null, message: null }
+      const message =
+        done.problem === 'missing'
+          ? 'На сервере нет этого прокси: похоже, его удалили вручную. Уберите его из списка и создайте заново.'
+          : done.problem === 'start'
+            ? `Прокси не запустился с новыми настройками — на сервере оставлены прежние логин и пароль.${done.log ? `\n${done.log}` : ''}`
+            : done.problem === 'no-sudo'
+              ? problemText('no-sudo', { user: session.username, port: proxy.port })
+              : 'Сервер не подтвердил смену пароля.'
+      return { proxy: null, problem: 'failed', message }
+    })
+    if (result.problem) return result
+    const updated: ProxyDef = { ...proxy, username }
+    await this.deps.secrets.setProxyPassword(proxy.id, password)
+    await this.deps.proxies.put(updated)
+    return { proxy: this.item(updated), problem: null, message: null }
+  }
+
   /** Проверить прокси (сохранённый или черновик из окна) и, если задана сессия, путь до её сервера. */
   async check(rawDraft: unknown, rawSessionId: unknown): Promise<ProxyCheckResult> {
     const d = isRecord(rawDraft) ? rawDraft : {}
@@ -231,11 +276,12 @@ export class ProxyService {
       host: d.host,
       // У прокси на сервере порт — часть имени службы: его меняют, только создав прокси заново.
       port: stored?.managed ? stored.port : d.port,
-      username: d.username,
+      // Логин и пароль прокси на сервере меняются только на сервере (changeLogin), не здесь.
+      username: stored?.managed ? stored.username : d.username,
       managed: stored?.managed ?? null
     })
     if (typeof checked === 'string') throw new Error(`Прокси: ${checked}.`)
-    const password = d.password === null || d.password === undefined ? null : typeof d.password === 'string' ? d.password : undefined
+    const password = stored?.managed || d.password === null || d.password === undefined ? null : typeof d.password === 'string' ? d.password : undefined
     if (password === undefined) throw new Error('Некорректный пароль.')
     if (checked.username) {
       if (password !== null) {

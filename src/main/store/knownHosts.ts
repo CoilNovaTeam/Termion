@@ -69,6 +69,36 @@ export class KnownHostsStore {
     await this.file.save(this.data)
   }
 
+  /**
+   * Ключи из файла переноса. Добавляются только новые; если для сервера уже записан другой
+   * ключ того же типа, свой остаётся, а сервер попадает в conflicts (решать — пользователю).
+   */
+  async importKeys(hosts: Record<string, Omit<KnownKey, 'addedAt'>[]>): Promise<{ added: number; conflicts: string[] }> {
+    let added = 0
+    const conflicts: string[] = []
+    const now = new Date().toISOString()
+    for (const [id, keys] of Object.entries(hosts)) {
+      const own = this.data.hosts[id] ?? []
+      const fresh: KnownKey[] = []
+      let conflict = false
+      for (const k of keys) {
+        const same = own.find((o) => o.keyType === k.keyType)
+        if (!same) fresh.push({ keyType: k.keyType, key: k.key, fingerprint: k.fingerprint, addedAt: now })
+        else if (same.key !== k.key) conflict = true
+      }
+      if (conflict) {
+        const m = /^\[(.*)\]:(\d+)$/.exec(id)
+        conflicts.push(m ? (m[2] === '22' ? m[1] : `${m[1]}:${m[2]}`) : id)
+      }
+      if (fresh.length) {
+        this.data.hosts[id] = [...own, ...fresh]
+        added++
+      }
+    }
+    if (added) await this.file.save(this.data)
+    return { added, conflicts }
+  }
+
   flush(): Promise<void> {
     return this.file.flush()
   }

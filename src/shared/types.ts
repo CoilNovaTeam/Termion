@@ -27,6 +27,13 @@ export interface SessionNode {
   tunnels?: Tunnel[]
   /** Как добираться до сервера. Не задано — напрямую. */
   via?: SessionRoute
+  /**
+   * Запасной путь: если основной не сработал из-за сети (сервер не ответил, порт закрыт,
+   * прокси или промежуточный сервер недоступны), Termion сразу пробует этот.
+   */
+  fallback?: SessionFallback
+  /** Сохранённые веб-панели сервера (страницы, которые открываются через него). */
+  web?: WebLink[]
 }
 
 /**
@@ -35,6 +42,9 @@ export interface SessionNode {
  * jump — через другой сервер из списка сессий: Termion входит на него, а оттуда идёт к нужному.
  */
 export type SessionRoute = { type: 'proxy'; proxyId: string } | { type: 'jump'; sessionId: string }
+
+/** Запасной путь: маршрут или «напрямую» (если основной путь — через прокси или сервер). */
+export type SessionFallback = SessionRoute | { type: 'direct' }
 
 export interface FolderNode {
   type: 'folder'
@@ -162,6 +172,22 @@ export interface ProxyProgress {
 
 /** Чего не хватило при создании прокси на сервере — окно покажет, что сделать. */
 export type ProxyCreateProblem = 'sudo-password' | 'sudo-wrong' | 'no-sudo' | 'no-python' | 'no-systemd' | 'port-busy' | 'failed'
+
+/** Итог смены логина и пароля прокси Termion на сервере. */
+export interface ProxyChangeResult {
+  /** Прокси с новым логином — при успехе. */
+  proxy: ProxyItem | null
+  /** sudo-password / sudo-wrong — нужен (другой) пароль sudo; остальное — не вышло. */
+  problem: ProxyCreateProblem | null
+  message: string | null
+}
+
+export interface ProxyChangeRequest {
+  id: string
+  username: string
+  password: string
+  sudoPassword?: string
+}
 
 export interface ProxyCreateResult {
   proxy: ProxyItem | null
@@ -406,6 +432,10 @@ export interface ConnInfo {
   hostKeyType: string
   fingerprint: string
   authMethod: string
+  /** Каким путём на самом деле подключились: null — напрямую. */
+  route: SessionRoute | null
+  /** true — основной путь не сработал, подключились запасным. */
+  fallback: boolean
 }
 
 export interface HostKeyNewPrompt {
@@ -639,4 +669,328 @@ export interface NotifyRequest {
   id: string
   title: string
   body: string
+}
+
+// ---------- диагностика подключения ----------
+
+export type DiagState = 'wait' | 'active' | 'ok' | 'warn' | 'fail' | 'skip'
+
+export interface DiagStep {
+  id: 'dns' | 'proxy' | 'hop' | 'tcp' | 'ssh' | 'stable'
+  label: string
+  state: DiagState
+  text?: string
+}
+
+/** Один путь до сервера: как настроено, запасной или через другой сервер. */
+export interface DiagPath {
+  id: string
+  title: string
+  role: 'primary' | 'fallback' | 'extra'
+  /** Путь как маршрут сессии; { type: 'direct' } — напрямую. */
+  route: SessionFallback
+  state: 'wait' | 'running' | 'ok' | 'flaky' | 'fail'
+  steps: DiagStep[]
+  /** Вывод по пути одной фразой. */
+  summary: string | null
+}
+
+export interface DiagAdvice {
+  tone: 'ok' | 'warn' | 'err'
+  text: string
+  /** Путь, который сработал, — предложить его основным или запасным. */
+  suggest: { route: SessionFallback; title: string } | null
+}
+
+export interface DiagReport {
+  jobId: string
+  sessionId: string
+  /** Куда подключаемся: host:port. */
+  target: string
+  done: boolean
+  paths: DiagPath[]
+  advice: DiagAdvice | null
+}
+
+export interface DiagRequest {
+  jobId: string
+  sessionId: string
+  /** Дополнительно проверить через эти серверы (вход — как обычно, с вопросами). */
+  via?: string[]
+}
+
+// ---------- службы и Docker на сервере ----------
+
+/** Состояние службы systemd (ActiveState). */
+export type ServiceActive = 'active' | 'inactive' | 'failed' | 'activating' | 'deactivating' | 'reloading' | 'other'
+
+export interface ServiceUnit {
+  /** Имя юнита: nginx.service. */
+  name: string
+  description: string
+  /** loaded, masked, error… (не найденные юниты в список не попадают). */
+  load: string
+  active: ServiceActive
+  /** running, exited, dead, failed… */
+  sub: string
+  /** Автозапуск: enabled, disabled, static, masked, indirect…; null — неизвестно. */
+  enabled: string | null
+}
+
+export type ContainerState = 'running' | 'exited' | 'paused' | 'restarting' | 'created' | 'dead' | 'removing' | 'other'
+
+export interface DockerContainer {
+  id: string
+  name: string
+  image: string
+  state: ContainerState
+  /** Как пишет docker: «Up 3 hours (healthy)», «Exited (1) 2 days ago». */
+  status: string
+  ports: string
+  health: 'healthy' | 'unhealthy' | 'starting' | null
+}
+
+/** Что видно о Docker: не установлен (null), список или почему его не видно. */
+export type DockerView =
+  | { containers: DockerContainer[]; problem: null; sudo: boolean }
+  | { containers: []; problem: 'denied' | 'daemon' | 'other'; text: string; sudo: false }
+
+export interface ServicesSnapshot {
+  at: number
+  /** null — на сервере нет systemd. */
+  systemd: ServiceUnit[] | null
+  /** null — Docker не установлен. */
+  docker: DockerView | null
+  /** Права root для действий: уже есть (root, sudo без пароля, пароль введён в этом подключении). */
+  privileged: boolean
+}
+
+export type ServiceKind = 'systemd' | 'docker'
+export type ServiceAction = 'start' | 'stop' | 'restart' | 'enable' | 'disable'
+
+export interface ServiceActionRequest {
+  connId: string
+  kind: ServiceKind
+  /** Имя юнита или id контейнера. */
+  name: string
+  action: ServiceAction
+  sudoPassword?: string
+}
+
+export type ServicePrivilegeProblem = 'sudo-password' | 'sudo-wrong' | 'no-sudo'
+
+export interface ServiceActionResult {
+  ok: boolean
+  problem: ServicePrivilegeProblem | 'failed' | null
+  message: string | null
+}
+
+export interface ServiceLogRequest {
+  connId: string
+  kind: ServiceKind
+  name: string
+  /** Сколько последних строк. */
+  lines: number
+  sudoPassword?: string
+}
+
+export interface ServiceLogResult {
+  text: string
+  /** Журнал не виден без прав (нужен пароль sudo). */
+  problem: ServicePrivilegeProblem | 'failed' | null
+  message: string | null
+}
+
+/** Следить за журналом: новые строки приходят событиями с этим jobId. */
+export interface ServiceFollowRequest extends ServiceLogRequest {
+  jobId: string
+}
+
+export interface ServiceFollowEvent {
+  jobId: string
+  text: string
+  /** Слежение закончилось (команда завершилась или подключение закрыто). */
+  done?: boolean
+}
+
+// ---------- перенос данных в файл и из файла ----------
+
+/** Что лежит в файле переноса (видно и до ввода пароля). */
+export interface TransferContents {
+  sessions: number
+  folders: number
+  macros: number
+  proxies: number
+  settings: boolean
+  /** Доверенных ключей серверов. */
+  knownHosts: number
+  /** Паролей сессий и прокси и фраз-паролей ключей. */
+  secrets: number
+}
+
+export interface ExportRequest {
+  /** Какие сессии выгрузить (вместе с их папками). Пусто — без сессий. */
+  sessionIds: string[]
+  macros: boolean
+  proxies: boolean
+  settings: boolean
+  /** Доверенные ключи выгружаемых серверов. */
+  knownHosts: boolean
+  /** Сохранённые пароли и фразы-пароли — только в зашифрованный файл. */
+  secrets: boolean
+  /** Пароль файла: обязателен, если выгружаются пароли; null — файл без шифрования. */
+  password: string | null
+}
+
+export interface ExportResult {
+  path: string
+  contents: TransferContents
+}
+
+export interface ImportSessionPreview {
+  name: string
+  /** Папки в файле: «Работа / Боевые». */
+  folder: string
+  host: string
+  port: number
+  username: string
+  /** Такая сессия (адрес, порт, пользователь) уже есть. */
+  duplicate: boolean
+  /** Вход по файлу ключа — сам ключ в файле не переносится. */
+  keyFile: boolean
+}
+
+export interface ImportPreview {
+  token: string
+  fileName: string
+  /** Когда и какой версией выгружено. */
+  createdAt: string
+  app: string
+  encrypted: boolean
+  /** Файл зашифрован, и пароль ещё не введён: видно только, что в нём. */
+  locked: boolean
+  contents: TransferContents
+  sessions: ImportSessionPreview[]
+  macros: string[]
+  proxies: string[]
+}
+
+export interface ImportRequest {
+  token: string
+  sessions: boolean
+  macros: boolean
+  proxies: boolean
+  settings: boolean
+  knownHosts: boolean
+  secrets: boolean
+  /** Не добавлять сессии, которые уже есть (ссылки на них идут к существующим). */
+  skipDuplicates: boolean
+  /** Положить сессии в новую папку с этим названием; null — в корень. */
+  folder: string | null
+}
+
+export interface ImportResult {
+  sessions: number
+  skipped: number
+  macros: number
+  proxies: number
+  settings: boolean
+  knownHosts: number
+  secrets: number
+  /** Новая папка с сессиями (чтобы раскрыть её в списке). */
+  folderId: string | null
+  /** Что пропущено и почему (несовпадающий ключ сервера, лимиты и т. п.). */
+  notes: string[]
+}
+
+// ---------- веб-панели серверов ----------
+
+/**
+ * Сохранённая веб-панель: страница, которую видно с самого сервера (панель управления,
+ * мониторинг, админка базы). Открывается во вкладке Termion, все запросы идут через сервер.
+ */
+export interface WebLink {
+  id: string
+  name: string
+  /** Адрес так, как его видит сервер: http://127.0.0.1:3000/ */
+  url: string
+}
+
+/** Что нашлось на сервере: порт, который отвечает как веб-страница. */
+export interface WebFound {
+  /** Адрес для открытия: http://127.0.0.1:3000/ */
+  url: string
+  host: string
+  port: number
+  scheme: 'http' | 'https'
+  /** Заголовок страницы, если он есть. */
+  title: string | null
+  /** Программа, которая слушает порт (видна не всегда: нужны права root). */
+  process: string | null
+  /** Что сервер сообщил о себе (заголовок Server). */
+  server: string | null
+  /** Код ответа: 200, 302, 401… */
+  status: number
+  /** Порт слушается только на самом сервере, из интернета его не видно. */
+  local: boolean
+}
+
+export interface WebScanResult {
+  found: WebFound[]
+  /** Сколько ещё портов слушается, но это не веб-страницы (базы данных, почта, SSH и т. п.). */
+  other: number
+  /** Почему список неполный или пустой (например, на сервере нет ни ss, ни /proc). */
+  note: string | null
+}
+
+/** Вкладка веб-панели подключена к серверу: в каком хранилище открывать страницу. */
+export interface WebAttachResult {
+  partition: string
+}
+
+/** Почему страница не открылась — по последней попытке соединиться через сервер. */
+export interface WebProblem {
+  kind: 'refused' | 'unreachable' | 'denied' | 'offline'
+  text: string
+}
+
+/** Сервер спрашивает логин и пароль (HTTP Basic/Digest). */
+export interface WebAuthRequest {
+  id: string
+  /** Какая страница спрашивает (id содержимого вкладки). */
+  contentsId: number
+  host: string
+  port: number
+  realm: string
+}
+
+/** Сочетание клавиш, нажатое на странице, которое должна обработать программа. */
+export interface WebKeyEvent {
+  contentsId: number
+  code: string
+  key: string
+  ctrl: boolean
+  shift: boolean
+  alt: boolean
+  meta: boolean
+}
+
+/** Страница попросила открыть ссылку в новом окне — открываем новой вкладкой. */
+export interface WebWindowEvent {
+  contentsId: number
+  url: string
+}
+
+/** Масштаб страницы изменился (Ctrl+колесо мыши). */
+export interface WebZoomEvent {
+  contentsId: number
+  level: number
+}
+
+/** Скачивание со страницы закончилось. */
+export interface WebDownloadEvent {
+  contentsId: number
+  name: string
+  path: string
+  state: 'completed' | 'cancelled' | 'interrupted'
 }

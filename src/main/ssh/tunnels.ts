@@ -77,16 +77,67 @@ export function socksReply(code: number): Buffer {
 }
 
 /** Почему сервер не открыл соединение — в код ответа SOCKS. */
-function socksCode(err: unknown): number {
+export function socksCode(err: unknown): number {
   const e = err as { reason?: number; message?: string }
   if (e?.reason === 1) return SOCKS.notAllowed
   if (e?.reason === 2) return /refused/i.test(String(e.message)) ? SOCKS.refused : SOCKS.hostUnreachable
   return SOCKS.failure
 }
 
+/**
+ * Сторона сервера SOCKS5: приветствие (только без пароля) и запрос CONNECT. Как соединиться,
+ * решает connect: ok() — соединение готово (клиенту уходит «успех», дальше данные идут как есть),
+ * fail(err) — не получилось (клиенту уходит код ошибки).
+ */
+export function acceptSocks(
+  sock: net.Socket,
+  connect: (host: string, port: number, ok: () => void, fail: (err: unknown) => void) => void
+): void {
+  let buf = Buffer.alloc(0)
+  let stage: 'greeting' | 'request' = 'greeting'
+  const refuse = (code: number) => {
+    sock.removeListener('data', onData)
+    sock.end(socksReply(code))
+  }
+  const onData = (chunk: Buffer) => {
+    buf = Buffer.concat([buf, chunk])
+    if (buf.length > 1024) return sock.destroy()
+    if (stage === 'greeting') {
+      const hello = parseSocksGreeting(buf)
+      if (hello === null) return
+      if (hello === 'bad') return sock.destroy()
+      buf = buf.subarray(hello.size)
+      if (!hello.noAuth) {
+        sock.removeListener('data', onData)
+        sock.end(Buffer.from([5, 0xff]))
+        return
+      }
+      sock.write(Buffer.from([5, 0]))
+      stage = 'request'
+    }
+    const req = parseSocksRequest(buf)
+    if (req === null) return
+    if (req === 'bad') return sock.destroy()
+    if ('reply' in req) return refuse(req.reply)
+    sock.removeListener('data', onData)
+    sock.pause()
+    const rest = buf.subarray(req.size)
+    if (rest.length) sock.unshift(rest)
+    connect(
+      req.host,
+      req.port,
+      () => sock.write(socksReply(SOCKS.ok)),
+      (err) => {
+        if (!sock.destroyed) sock.end(socksReply(socksCode(err)))
+      }
+    )
+  }
+  sock.on('data', onData)
+}
+
 // ---------- набор туннелей подключения ----------
 
-type Pipe = net.Socket | ClientChannel
+export type Pipe = net.Socket | ClientChannel
 
 interface Running {
   tunnel: Tunnel
@@ -112,7 +163,7 @@ function listenError(err: unknown, port: number): string {
  * Соединить два потока в обе стороны. Одна сторона закрылась — вторую закрываем мягко
  * (дописав то, что уже в пути), а если она не закроется сама — через несколько секунд принудительно.
  */
-function join(a: Pipe, b: Pipe): void {
+export function join(a: Pipe, b: Pipe): void {
   const kill = () => {
     a.destroy()
     b.destroy()
@@ -280,48 +331,7 @@ export class TunnelSet {
 
   /** SOCKS5: приветствие, запрос CONNECT, затем обычная пересылка через сервер. */
   private serveSocks(r: Running, sock: net.Socket): void {
-    let buf = Buffer.alloc(0)
-    let stage: 'greeting' | 'request' = 'greeting'
-    const refuse = (code: number) => {
-      sock.removeListener('data', onData)
-      sock.end(socksReply(code))
-    }
-    const onData = (chunk: Buffer) => {
-      buf = Buffer.concat([buf, chunk])
-      if (buf.length > 1024) return sock.destroy()
-      if (stage === 'greeting') {
-        const hello = parseSocksGreeting(buf)
-        if (hello === null) return
-        if (hello === 'bad') return sock.destroy()
-        buf = buf.subarray(hello.size)
-        if (!hello.noAuth) {
-          sock.removeListener('data', onData)
-          sock.end(Buffer.from([5, 0xff]))
-          return
-        }
-        sock.write(Buffer.from([5, 0]))
-        stage = 'request'
-      }
-      const req = parseSocksRequest(buf)
-      if (req === null) return
-      if (req === 'bad') return sock.destroy()
-      if ('reply' in req) return refuse(req.reply)
-      sock.removeListener('data', onData)
-      sock.pause()
-      const rest = buf.subarray(req.size)
-      if (rest.length) sock.unshift(rest)
-      this.forward(
-        r,
-        sock,
-        req.host,
-        req.port,
-        () => sock.write(socksReply(SOCKS.ok)),
-        (err) => {
-          if (!sock.destroyed) sock.end(socksReply(socksCode(err)))
-        }
-      )
-    }
-    sock.on('data', onData)
+    acceptSocks(sock, (host, port, ok, fail) => this.forward(r, sock, host, port, ok, fail))
   }
 
   /** Соединение пришло на порт сервера (-R) — ведём его к адресу на компьютере. */

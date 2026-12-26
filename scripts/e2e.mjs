@@ -4,6 +4,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
 import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -390,7 +391,59 @@ writeFileSync(clientKeyPath, clientKey.private)
 const hostKey = generateKey().private
 
 // proxyHost: на этот «сервер» можно поставить прокси Termion (тестовый сервер запустит настоящий прокси на 127.0.0.1).
-const server = await startTestServer({ password: PASSWORD, sftpRoot, hostKey, clientKeys: [clientKey.parsed], proxyHost: {} })
+// fakeDns: имена, которые этот сервер «видит» в своей сети (для проверки пути через него).
+const fakeDns = {}
+// Службы и контейнеры «сервера» (выдуманные) — для вкладки «Службы».
+const WEB_ID = 'a1b2c3d4e5f6'.repeat(5) + 'a1b2'
+const fakeServices = {
+  units: [
+    { name: 'nginx.service', description: 'A high performance web server', active: 'active', sub: 'running', enabled: 'enabled' },
+    { name: 'demo-worker.service', description: 'Demo queue worker', active: 'failed', sub: 'failed', enabled: 'enabled', broken: true },
+    { name: 'backup.service', description: 'Nightly backup', active: 'inactive', sub: 'dead', enabled: 'disabled' },
+    { name: 'ssh.service', description: 'OpenBSD Secure Shell server', active: 'active', sub: 'running', enabled: 'enabled' },
+    { name: 'cron.service', description: 'Regular background program processing daemon', active: 'active', sub: 'running', enabled: 'enabled' }
+  ],
+  containers: [
+    { id: WEB_ID, name: 'web', image: 'nginx:1.27', state: 'running', status: 'Up 3 hours (healthy)', ports: '0.0.0.0:8080->80/tcp', logs: ['2026-01-01T00:00:00Z GET / 200', '2026-01-01T00:00:01Z GET /health 200'] },
+    { id: 'b2c3d4e5f6a1'.repeat(5) + 'b2c3', name: 'db', image: 'postgres:16', state: 'exited', status: 'Exited (1) 2 days ago' }
+  ],
+  journal: { 'nginx.service': Array.from({ length: 40 }, (_, i) => `2026-01-01T00:00:${String(i).padStart(2, '0')}+0000 demo nginx[100]: request ${i + 1} served`) },
+  log: []
+}
+// Веб-панель «на сервере»: настоящая страница на 127.0.0.1 компьютера (тестовый сервер ведёт туда
+// direct-tcpip), имя demo-panel.internal знает только сервер. Каждый запрос страницы записывается.
+const webHits = []
+const WEB_PAGES = { '/': 'Demo dashboard', '/about': 'About demo', '/report': 'Demo report' }
+const webPage = createHttpServer((req, res) => {
+  webHits.push({ host: req.headers.host ?? '', url: req.url ?? '', ua: req.headers['user-agent'] ?? '', cookie: req.headers.cookie ?? '' })
+  const title = WEB_PAGES[req.url ?? '']
+  if (!title) {
+    res.writeHead(404)
+    return res.end('not found')
+  }
+  const headers = { 'Content-Type': 'text/html; charset=utf-8' }
+  if (!req.headers.cookie?.includes('demo=1')) headers['Set-Cookie'] = 'demo=1; Path=/; HttpOnly'
+  res.writeHead(200, headers)
+  res.end(
+    `<!doctype html><title>${title}</title><body style="font:15px sans-serif;padding:24px;background:#f6f7f9;color:#222">` +
+      `<h1>${title}</h1><p>Termion e2e panel: status ok, 3 workers.</p>` +
+      '<p><a id="about" href="/about">About</a> · <a id="blank" href="/report" target="_blank">Report in a new window</a></p></body>'
+  )
+})
+await new Promise((r) => webPage.listen(0, '127.0.0.1', r))
+const webPort = webPage.address().port
+const webClosed = await freePort()
+fakeDns['demo-panel.internal'] = '127.0.0.1'
+const webListen = {
+  ss: [
+    'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process',
+    `LISTEN 0 4096 127.0.0.1:${webPort} 0.0.0.0:* users:(("demo-panel",pid=10,fd=3))`,
+    `LISTEN 0 128 127.0.0.1:${webClosed} 0.0.0.0:*`,
+    'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+  ].join('\n')
+}
+const pageHits = () => webHits.filter((h) => h.url === '/' && /Chrome\//.test(h.ua))
+const server = await startTestServer({ password: PASSWORD, sftpRoot, hostKey, clientKeys: [clientKey.parsed], proxyHost: {}, hosts: fakeDns, services: fakeServices, webListen })
 // Второй «сервер» для обзора: другой Linux и почти заполненный диск.
 const server2 = await startTestServer({ hostKey, clientKeys: [clientKey.parsed], fakeLinux: { os: 'Debian GNU/Linux 12 (bookworm)', rootUsedPct: 93 } })
 seedServerFiles(server)
@@ -999,22 +1052,57 @@ try {
       await pc.getByLabel('Сервер, на котором будет работать прокси').selectOption(testId)
       const proxyPort = await freePort()
       await pc.getByLabel('Порт').fill(String(proxyPort))
-      if ((await pc.getByLabel('Пароль').inputValue()).length !== 20) fail('пароль прокси не сгенерирован')
+      const proxyPassword = await pc.getByLabel('Пароль').inputValue()
+      if (proxyPassword.length !== 20) fail('пароль прокси не сгенерирован')
       await shot(win, 'v2-proxy-create')
       await pc.getByRole('button', { name: 'Создать прокси' }).click()
       const ready = win.locator('.modal', { hasText: 'Прокси работает' })
       await ready.waitFor({ timeout: 30_000 })
-      if (!(await ready.innerText()).includes(`socks5://127.0.0.1:${proxyPort}`)) fail('в итоге нет адреса SOCKS5')
+      if (!(await ready.innerText()).includes(`socks5://termion:••••••@127.0.0.1:${proxyPort}`)) fail('в итоге нет ссылки SOCKS5 (со скрытым паролем)')
+      if ((await ready.innerText()).includes(proxyPassword)) fail('пароль прокси виден без нажатия на «глаз»')
       if (!server.proxies.has(`termion-proxy-${proxyPort}`)) fail('на тестовом сервере не запущен прокси')
       await shot(win, 'v3-proxy-ready')
+
+      // Копирование из окна: в буфере ссылка целиком, сообщение «скопировано» видно поверх окна.
+      const readClipboard = () => app.evaluate(({ clipboard }) => clipboard.readText())
+      const fullLink = `socks5://termion:${proxyPassword}@127.0.0.1:${proxyPort}`
+      const onTop = (loc) =>
+        loc.evaluate((el) => {
+          const r = el.getBoundingClientRect()
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          return !!hit && (el === hit || el.contains(hit))
+        })
+      await setClipboard('')
+      await ready.getByRole('button', { name: 'Копировать: SOCKS5' }).click()
+      if ((await readClipboard()) !== fullLink) fail('в мастере скопирована не вся ссылка SOCKS5')
+      const readyToast = win.locator('.toast', { hasText: 'Ссылка SOCKS5 с логином и паролем скопирована' })
+      await readyToast.waitFor()
+      if (!(await onTop(readyToast))) fail('сообщение «скопировано» спряталось под окном мастера')
       await ready.getByRole('button', { name: 'Готово' }).click()
+
       const pxCard = pxModal.locator('.px-card', { hasText: 'Тестовый сервер — прокси' })
       await pxCard.waitFor()
       await pxCard.getByTitle('Проверить с этого компьютера').click()
       await pxCard.locator('.px-status.ok').waitFor({ timeout: 15_000 })
       await shot(win, 'v4-proxies-list')
+
+      // Меню «Копировать адрес» — поверх окна «Прокси», по нему можно щёлкнуть.
+      await setClipboard('')
+      await pxCard.getByTitle('Копировать адрес').click()
+      const fullItem = win.locator('.ctx-item', { hasText: 'целиком' }).first()
+      await fullItem.waitFor()
+      if (!(await onTop(fullItem))) fail('меню копирования открылось под окном «Прокси»')
+      await shot(win, 'v4b-proxy-copy-menu')
+      await fullItem.click()
+      await win.waitForFunction(() => !document.querySelector('.ctx'))
+      for (let i = 0; i < 20 && (await readClipboard()) !== fullLink; i++) await win.waitForTimeout(100)
+      if ((await readClipboard()) !== fullLink) fail('из меню скопирована не вся ссылка SOCKS5')
+      const listToast = win.locator('.toast', { hasText: 'Ссылка SOCKS5 с логином и паролем скопирована' }).last()
+      await listToast.waitFor()
+      if (!(await onTop(listToast))) fail('сообщение «скопировано» спряталось под окном «Прокси»')
+      if (!(await win.evaluate(() => !!document.activeElement?.closest('.modal')))) fail('после меню фокус не вернулся в окно «Прокси»')
       await pxModal.getByRole('button', { name: 'Готово' }).click()
-      log('Прокси на сервере: мастер (сервер, случайный порт и пароль), установка, адреса; в списке — «работает» после проверки')
+      log('Прокси на сервере: мастер (сервер, случайный порт и пароль), установка, ссылка целиком; в списке — «работает» после проверки; меню копирования поверх окна')
 
       await win.keyboard.press('Control+Shift+N')
       await win.getByLabel('Название').fill('За прокси')
@@ -1053,6 +1141,35 @@ try {
       await win.keyboard.press('Control+Shift+W')
       log('Сессия «Через прокси»: подключение через созданный прокси, значок в списке, «через …» в строке состояния')
 
+      // Смена логина и пароля на сервере: служба перезапущена с новыми, Termion помнит новый пароль сам.
+      await win.locator('.titlebar button[aria-label="Прокси"]').click()
+      await pxCard.getByTitle('Изменить').click()
+      await win.getByRole('button', { name: 'Сменить логин и пароль…' }).click()
+      const change = win.getByRole('group', { name: 'Смена логина и пароля прокси' })
+      await change.getByLabel('Новый логин').fill('termion2')
+      const newProxyPassword = await change.getByLabel('Новый пароль').inputValue()
+      if (newProxyPassword.length !== 20 || newProxyPassword === proxyPassword) fail('новый пароль прокси не сгенерирован')
+      await change.locator('.note', { hasText: 'Служба прокси на сервере перезапустится' }).waitFor()
+      await shot(win, 'v6b-proxy-change')
+      await change.getByRole('button', { name: 'Сменить на сервере' }).click()
+      await win.locator('.toast', { hasText: 'Логин и пароль прокси сменены на сервере' }).waitFor({ timeout: 20_000 })
+      await win.locator('.px-login', { hasText: 'termion2' }).waitFor()
+      if (!(await win.evaluate(() => document.activeElement?.textContent?.includes('Сменить логин и пароль')))) fail('после смены фокус не вернулся на кнопку')
+      await win.keyboard.press('Escape')
+      await pxCard.getByTitle('Проверить с этого компьютера').click()
+      await pxCard.locator('.px-status.ok').waitFor({ timeout: 15_000 })
+      await setClipboard('')
+      await pxCard.getByTitle('Копировать адрес').click()
+      await win.locator('.ctx-item', { hasText: 'целиком' }).first().click()
+      const newLink = `socks5://termion2:${newProxyPassword}@127.0.0.1:${proxyPort}`
+      for (let i = 0; i < 20 && (await readClipboard()) !== newLink; i++) await win.waitForTimeout(100)
+      if ((await readClipboard()) !== newLink) fail('после смены в ссылке старые логин или пароль')
+      await pxModal.getByRole('button', { name: 'Готово' }).click()
+      await win.locator('.row.sess', { hasText: 'За прокси' }).dblclick()
+      await waitStatus(win, 'Подключено')
+      await win.keyboard.press('Control+Shift+W')
+      log('Смена логина и пароля прокси на сервере: служба перезапущена, проверка «работает», ссылка и подключение — с новыми')
+
       await win.locator('.titlebar button[aria-label="Прокси"]').click()
       await pxCard.getByTitle('Удалить…').click()
       await pxCard.locator('.px-remove', { hasText: 'станет подключаться напрямую' }).waitFor()
@@ -1076,6 +1193,377 @@ try {
       log('Удаление прокси с сервера: служба остановлена, сессия снова подключается напрямую')
     } finally {
       await behind.close()
+    }
+  }
+
+  // ---------- не подключается: диагностика и запасной путь ----------
+  {
+    // «За стеной»: имя сервера не находится с этого компьютера, но видно с «Тестового сервера».
+    const walled = await startTestServer({ password: PASSWORD })
+    fakeDns['behind.invalid'] = '127.0.0.1'
+    const findNode = (nodes, name) => {
+      for (const n of nodes ?? []) {
+        if (n.name === name) return n
+        const inner = n.type === 'folder' ? findNode(n.children, name) : null
+        if (inner) return inner
+      }
+      return null
+    }
+    try {
+      await win.keyboard.press('Control+Shift+N')
+      await win.getByLabel('Название').fill('За стеной')
+      await win.getByLabel('Адрес сервера').fill(`${TEST_USER}@behind.invalid:${walled.port}`)
+      await win.getByLabel('Название').click()
+      await win.getByRole('button', { name: 'Сохранить и подключиться' }).click()
+      const failbar = win.locator('.term-view.active .term-fail')
+      await failbar.waitFor({ timeout: 20_000 })
+      await shot(win, 'w1-connect-failed')
+      await failbar.getByRole('button', { name: 'Диагностика' }).click()
+      const dg = win.locator('.modal', { hasText: 'Диагностика подключения' })
+      await dg.locator('.dg-path.is-fail', { hasText: 'Напрямую с этого компьютера' }).waitFor({ timeout: 20_000 })
+      await dg.locator('.dg-path.is-ok', { hasText: 'Через сервер «Тестовый сервер»' }).waitFor({ timeout: 20_000 })
+      await dg.locator('.dg-advice .note.warn').waitFor()
+      if (!(await dg.locator('.dg-path.is-fail').innerText()).includes('Имя сервера')) fail('в диагностике нет шага «Имя сервера»')
+      await win.waitForTimeout(250)
+      await shot(win, 'w2-diagnose')
+      await dg.getByRole('button', { name: 'Сделать запасным путём' }).click()
+      await dg.locator('.note.ok', { hasText: 'запасной путь — через сервер «Тестовый сервер»' }).waitFor()
+      const fbSaved = (d) => findNode(d.tree, 'За стеной')?.fallback?.type === 'jump' && !findNode(d.tree, 'За стеной')?.via
+      if (!fbSaved(await readJsonWhen(join(dataDir, 'sessions.json'), fbSaved))) fail('запасной путь из диагностики не сохранён')
+      await shot(win, 'w3-diagnose-applied')
+      await dg.getByRole('button', { name: 'Подключиться' }).click()
+      await win.getByRole('button', { name: 'Доверять и подключиться' }).click({ timeout: 30_000 })
+      await win.getByPlaceholder('пароль', { exact: true }).fill(PASSWORD)
+      await win.keyboard.press('Enter')
+      await waitStatus(win, 'Подключено', 30_000)
+      await win.locator('.status .st-fallback', { hasText: 'запасной путь: через «Тестовый сервер»' }).waitFor()
+      if (await failbar.count()) fail('плашка «Не удалось подключиться» осталась после подключения')
+      await typeInTerminal(win, 'hello via fallback')
+      await waitServerLine(walled, 'hello via fallback')
+      await shot(win, 'w4-fallback-connected')
+
+      // Окно сессии: запасной путь виден и меняется там же.
+      await win.locator('.row.sess', { hasText: 'За стеной' }).click({ button: 'right' })
+      await win.locator('.ctx-item', { hasText: 'Изменить…' }).click()
+      const sd = win.locator('.modal', { has: win.getByLabel('Запасной путь', { exact: true }) })
+      if (!(await sd.getByRole('checkbox', { name: 'Если не получится — запасной путь' }).isChecked())) fail('в окне сессии не отмечен запасной путь')
+      const fbText = await sd.getByLabel('Запасной путь', { exact: true }).evaluate((el) => el.selectedOptions[0]?.textContent ?? '')
+      if (!fbText.includes('Тестовый сервер')) fail(`в окне сессии другой запасной путь: ${fbText}`)
+      await shot(win, 'w5-session-fallback')
+      await win.keyboard.press('Escape')
+      await win.keyboard.press('Control+Shift+W')
+      await win.locator('.row.sess', { hasText: 'За стеной' }).click({ button: 'right' })
+      await win.locator('.ctx-item', { hasText: 'Удалить' }).click()
+      await win.locator('.modal').getByRole('button', { name: 'Удалить' }).click()
+      await win.locator('.row.sess', { hasText: 'За стеной' }).waitFor({ state: 'detached' })
+      await win.locator('.tab.is-term', { hasText: 'Тестовый сервер' }).first().click()
+      await waitStatus(win, 'Подключено')
+      log('Не подключилось: плашка «Диагностика» → путь напрямую не работает, через открытый сервер — да; «Сделать запасным» → подключение запасным путём, значок в строке состояния')
+    } finally {
+      await walled.close()
+      delete fakeDns['behind.invalid']
+    }
+  }
+
+  // ---------- службы и Docker ----------
+  {
+    await win.locator('.tab.is-term', { hasText: 'Тестовый сервер' }).first().click({ button: 'right' })
+    await win.locator('.ctx-item', { hasText: 'Службы и Docker' }).click()
+    const svcTab = win.locator('.tab.is-svc', { hasText: 'Службы · Тестовый сервер' })
+    await svcTab.waitFor()
+    const svc = win.locator('.svc.active')
+    const rows = svc.locator('.svc-row')
+    await rows.first().waitFor({ timeout: 15_000 })
+    if (!(await rows.first().innerText()).includes('demo-worker')) fail('служба с ошибкой не первая в списке')
+    if ((await svc.locator('.svc-bad').first().innerText()).trim() !== '1') fail('нет отметки «1 с ошибкой»')
+    if (await rows.filter({ hasText: 'ghost' }).count()) fail('в списке ссылка на несуществующую службу')
+    await svc.getByRole('button', { name: 'С ошибкой', exact: true }).click()
+    if ((await rows.count()) !== 1) fail('фильтр «С ошибкой» показывает не одну службу')
+    await svc.getByRole('button', { name: 'Все', exact: true }).click()
+    await svc.getByLabel('Поиск служб').fill('nginx')
+    await until(async () => (await rows.count()) === 1, 'поиск «nginx» не оставил одну службу')
+    await rows.first().click()
+    const logText = svc.locator('.svc-log-text')
+    await until(async () => (await logText.innerText()).includes('request 40 served'), 'журнал nginx не показан')
+    await svc.getByRole('button', { name: 'Следить', exact: true }).click()
+    await until(async () => (await logText.innerText()).includes('test follow line 2'), 'слежение не присылает новые строки', 10_000)
+    await shot(win, 'x1-services-log')
+    await svc.getByRole('button', { name: 'Слежу', exact: true }).click()
+    await svc.getByRole('button', { name: 'Следить', exact: true }).waitFor()
+    // Боевой сервер — перезапуск с вопросом.
+    await rows.first().getByRole('button', { name: 'Перезапустить nginx' }).click()
+    const ask = win.locator('.modal', { hasText: 'на боевом сервере' })
+    await ask.waitFor()
+    await ask.getByRole('button', { name: 'Перезапустить', exact: true }).click()
+    await win.locator('.toast', { hasText: 'Служба «nginx.service» перезапущена' }).waitFor({ timeout: 15_000 })
+    if (fakeServices.log.at(-1) !== 'systemctl restart nginx.service root') fail(`на сервере выполнено не то: ${fakeServices.log.at(-1)}`)
+    // Служба не запускается — текст ошибки и кнопка «Показать журнал».
+    await svc.getByLabel('Поиск служб').fill('')
+    await rows.filter({ hasText: 'demo-worker' }).getByRole('button', { name: 'Запустить demo-worker' }).click()
+    await svc.locator('.svc-failure', { hasText: 'failed because the control process exited' }).waitFor({ timeout: 15_000 })
+    await shot(win, 'x2-services-failed')
+    await svc.locator('.svc-failure').getByRole('button', { name: 'Скрыть', exact: true }).click()
+    // Остановка SSH — отдельное предупреждение.
+    await rows.filter({ hasText: 'ssh' }).getByRole('button', { name: 'Остановить ssh' }).click()
+    const sshAsk = win.locator('.modal', { hasText: 'Это служба SSH' })
+    await sshAsk.waitFor()
+    await sshAsk.getByRole('button', { name: 'Отмена' }).click()
+    if (fakeServices.log.some((l) => l.startsWith('systemctl stop ssh'))) fail('SSH остановлен без подтверждения')
+    // Docker: контейнеры, остановка с вопросом.
+    await svc.getByRole('tab', { name: /Docker/ }).click()
+    await rows.filter({ hasText: 'web' }).waitFor()
+    if (!(await rows.filter({ hasText: 'db' }).innerText()).includes('упал, код 1')) fail('у контейнера db не видно, что он упал')
+    await shot(win, 'x3-services-docker')
+    await rows.filter({ hasText: 'web' }).getByRole('button', { name: 'Остановить web' }).click()
+    await win.locator('.modal', { hasText: 'Остановить контейнер «web»' }).getByRole('button', { name: 'Остановить', exact: true }).click()
+    await rows.filter({ hasText: 'web' }).locator('.svc-state', { hasText: 'остановлен' }).waitFor({ timeout: 15_000 })
+    await svcTab.click({ button: 'right' })
+    await win.locator('.ctx-item', { hasText: 'Закрыть' }).first().click()
+    await svcTab.waitFor({ state: 'detached' })
+    await waitStatus(win, 'Подключено')
+    log('Службы и Docker: вкладка из меню; упавшая служба сверху, фильтр и поиск; журнал и «Следить»; перезапуск на боевом — с вопросом; ошибка запуска с текстом; SSH и контейнер — с подтверждением')
+  }
+
+  // ---------- веб-панель сервера ----------
+  {
+    // «Открыть в браузере компьютера» не запускает настоящий браузер — только запоминает адрес.
+    await app.evaluate(({ shell }) => {
+      globalThis.e2eOpened = []
+      shell.openExternal = async (url) => {
+        globalThis.e2eOpened.push(url)
+      }
+    })
+    const termTab = win.locator('.tab.is-term', { hasText: 'Тестовый сервер' }).first()
+    await termTab.click({ button: 'right' })
+    await win.locator('.ctx-item', { hasText: 'Веб-панель…' }).click()
+    const dlg = win.locator('.modal', { hasText: 'Веб-панель — «Тестовый сервер»' })
+    await dlg.waitFor()
+    const found = dlg.locator(`[data-found="${webPort}"]`)
+    await found.waitFor({ timeout: 20_000 })
+    const foundText = await found.innerText()
+    if (!foundText.includes('Demo dashboard') || !foundText.includes('только на сервере') || !foundText.includes('demo-panel')) fail(`найдено: ${foundText}`)
+    if (await dlg.locator(`[data-found="${webClosed}"]`).count()) fail('закрытый порт показан как страница')
+    if (await dlg.locator('[data-found="22"]').count()) fail('порт SSH показан как страница')
+    await win.waitForTimeout(300)
+    await shot(win, 'o1-web-found')
+    await found.getByRole('button', { name: 'Открыть', exact: true }).click()
+    await dlg.waitFor({ state: 'detached' })
+    const webTab = win.locator('.tab.is-web')
+    const wv = win.locator('.wv.active')
+    // Заголовок на вкладке сначала — из поиска; ждём саму страницу.
+    await until(() => pageHits().length > 0, () => `страницу не запросил браузер Termion; запросы: ${JSON.stringify(webHits)}`, 20_000)
+    await wv.locator('.wv-cover').waitFor({ state: 'detached', timeout: 10_000 })
+    await until(async () => (await webTab.first().innerText()).includes('Demo dashboard'), 'заголовок страницы не появился на вкладке')
+    const firstHit = pageHits()[0]
+    if (firstHit.host !== `127.0.0.1:${webPort}`) fail(`Host страницы: ${firstHit.host}`)
+    if (/Electron|Termion/i.test(firstHit.ua)) fail(`в подписи браузера название программы: ${firstHit.ua}`)
+    log('Веб-панель: окно из меню вкладки сам нашёл страницу сервера («только на сервере», программа), SSH и закрытый порт не показаны; страница открылась вкладкой с её заголовком')
+
+    // Имя, которое знает только сервер: страница могла прийти только через него.
+    const addr = wv.getByLabel('Адрес страницы на сервере')
+    await addr.click()
+    await addr.fill(`demo-panel.internal:${webPort}/about`)
+    await addr.press('Enter')
+    await until(async () => (await webTab.first().innerText()).includes('About demo'), 'страница по имени из сети сервера не открылась', 15_000)
+    if (!webHits.some((h) => h.host === `demo-panel.internal:${webPort}` && h.url === '/about')) fail('запрос по имени сервера не дошёл со своим Host')
+    await shot(win, 'o2-web-page')
+    await wv.getByRole('button', { name: 'Назад', exact: true }).click()
+    await until(async () => (await webTab.first().innerText()).includes('Demo dashboard'), '«Назад» не вернул прошлую страницу')
+    log('Веб-панель: адрес из сети сервера (имя знает только сервер) открылся через него с правильным Host; «Назад» работает')
+
+    // Ссылка «в новом окне» — новая вкладка Termion.
+    const tabsBefore = await webTab.count()
+    await win.evaluate(() => document.querySelector('.wv.active .wv-page').executeJavaScript("document.getElementById('blank').click()", true))
+    const reportTab = webTab.filter({ hasText: 'Demo report' })
+    await reportTab.waitFor({ timeout: 15_000 })
+    if ((await webTab.count()) !== tabsBefore + 1) fail('ссылка «в новом окне» открыла не одну вкладку')
+    await reportTab.click({ button: 'right' })
+    await win.locator('.ctx-item', { hasText: 'Закрыть' }).first().click()
+    await reportTab.waitFor({ state: 'detached' })
+    const dashTab = webTab.filter({ hasText: 'Demo dashboard' })
+    await dashTab.click()
+    await wv.locator('.wv-page').waitFor()
+
+    // Меню страницы — поверх неё; поиск по странице.
+    const box = await wv.locator('.wv-page').boundingBox()
+    await win.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' })
+    const findItem = win.locator('.ctx-item', { hasText: 'Найти на странице' })
+    await findItem.waitFor({ timeout: 8000 })
+    const menuBox = await win.locator('.ctx').boundingBox()
+    if (Math.abs(menuBox.x - (box.x + box.width / 2)) > 12 || Math.abs(menuBox.y - (box.y + box.height / 2)) > 12)
+      fail(`меню страницы не там, где щёлкнули: ${Math.round(menuBox.x)},${Math.round(menuBox.y)}`)
+    await shot(win, 'o3-web-menu')
+    await findItem.click()
+    const findInput = wv.getByLabel('Найти на странице')
+    await findInput.fill('workers')
+    await until(async () => (await wv.locator('.ts-count').innerText()).includes('1 из 1'), 'поиск по странице не нашёл текст')
+    await shot(win, 'o4-web-find')
+    await findInput.press('Escape')
+    await findInput.waitFor({ state: 'detached' })
+
+    // F5 на самой странице — обновить; cookie страница помнит. Клавиша приходит в страницу так же,
+    // как от клавиатуры (Playwright посылает её окну, а не странице внутри).
+    const before = pageHits().length
+    await win.mouse.click(box.x + box.width / 2, box.y + box.height - 30)
+    await app.evaluate(({ webContents }, url) => {
+      const guest = webContents.getAllWebContents().find((w) => w.getType() === 'webview' && w.getURL() === url)
+      guest.sendInputEvent({ type: 'keyDown', keyCode: 'F5' })
+      guest.sendInputEvent({ type: 'keyUp', keyCode: 'F5' })
+    }, `http://127.0.0.1:${webPort}/`)
+    await until(() => pageHits().length > before, 'F5 на странице не обновил её')
+    if (!pageHits().at(-1).cookie.includes('demo=1')) fail('страница не помнит cookie')
+    log('Веб-панель: ссылка «в новом окне» — вкладкой Termion; меню страницы поверх неё; поиск по странице; F5 на странице обновляет, cookie хранятся')
+
+    // Сохранить в сессии.
+    await wv.getByRole('button', { name: 'Сохранить в сессии' }).click()
+    const saveDlg = win.locator('.modal', { hasText: 'Сохранить веб-панель' })
+    await saveDlg.waitFor()
+    if ((await saveDlg.getByLabel('Название').inputValue()) !== 'Demo dashboard') fail('название не взято из заголовка страницы')
+    await saveDlg.getByRole('button', { name: 'Сохранить', exact: true }).click()
+    await saveDlg.waitFor({ state: 'detached' })
+    await wv.getByRole('button', { name: 'Сохранённая панель' }).waitFor()
+    const hasLink = (d) => JSON.stringify(d).includes(`"url":"http://127.0.0.1:${webPort}/"`)
+    if (!hasLink(await readJsonWhen(join(dataDir, 'sessions.json'), hasLink))) fail('веб-панель не сохранена в сессии')
+
+    // Открыть в браузере компьютера: временный порт на 127.0.0.1 ведёт к странице через сервер.
+    await wv.getByRole('button', { name: 'Открыть в браузере' }).click()
+    await until(async () => (await app.evaluate(() => globalThis.e2eOpened.length)) > 0, 'адрес для браузера не открыт')
+    const opened = (await app.evaluate(() => globalThis.e2eOpened))[0]
+    if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(opened)) fail(`адрес для браузера: ${opened}`)
+    const viaLocal = await fetch(opened).then((r) => r.text())
+    if (!viaLocal.includes('Demo dashboard')) fail('временный адрес не ведёт к странице')
+    log('Веб-панель: сохранена в сессии звёздочкой (название — из заголовка); «Открыть в браузере» даёт рабочий адрес 127.0.0.1')
+
+    // «Забыть входы» — окно поверх страницы; после него страница приходит без cookie.
+    await wv.getByRole('button', { name: 'Ещё', exact: true }).click()
+    await win.locator('.ctx-item', { hasText: 'Забыть входы' }).click()
+    const forget = win.locator('.modal', { hasText: 'Забыть входы?' })
+    await forget.waitFor()
+    await win.waitForTimeout(300)
+    await shot(win, 'o5-web-modal')
+    const beforeForget = pageHits().length
+    await forget.getByRole('button', { name: 'Забыть', exact: true }).click()
+    await win.locator('.toast', { hasText: 'Входы на страницах этого сервера забыты' }).waitFor()
+    await until(() => pageHits().length > beforeForget, 'после «Забыть входы» страница не обновилась')
+    if (pageHits().at(-1).cookie) fail(`после «Забыть входы» остались cookie: ${pageHits().at(-1).cookie}`)
+
+    // Порт, на котором никто не слушает: понятная причина вместо пустой страницы.
+    await addr.click()
+    await addr.fill(String(webClosed))
+    await addr.press('Enter')
+    const cover = wv.locator('.wv-cover')
+    await cover.waitFor({ timeout: 15_000 })
+    await until(async () => (await cover.innerText()).includes(`соединиться с 127.0.0.1:${webClosed}`), async () => `нет причины: ${await cover.innerText().catch(() => '')}`, 10_000)
+    if ((await addr.inputValue()) !== `http://127.0.0.1:${webClosed}/`) fail(`в строке адреса не тот адрес: ${await addr.inputValue()}`)
+    await shot(win, 'o6-web-failed')
+    log('Веб-панель: «Забыть входы» — с вопросом поверх страницы, cookie стёрты; закрытый порт — понятная причина и кнопки')
+
+    // Сохранённая панель — в меню сессии.
+    await win.locator('.row.sess', { hasText: 'Тестовый сервер' }).click({ button: 'right' })
+    await win.locator('.ctx-item', { hasText: 'Открыть «Demo dashboard»' }).click()
+    await until(async () => (await win.locator('.wv.active .wv-cover').count()) === 0 && (await win.locator('.tab.is-web.active').innerText()).includes('Demo dashboard'), 'сохранённая панель не открылась из меню сессии', 15_000)
+    while ((await webTab.count()) > 0) {
+      await webTab.first().click({ button: 'right' })
+      await win.locator('.ctx-item', { hasText: 'Закрыть' }).first().click()
+      await win.waitForTimeout(150)
+    }
+    await waitStatus(win, 'Подключено')
+    log('Веб-панель: сохранённая страница открывается из меню сессии; вкладки закрываются')
+  }
+
+  // ---------- перенос на другой компьютер: выгрузка в файл и загрузка из него ----------
+  {
+    const FILE_PASSWORD = 'e2e-файл-пароль'
+    const transferPath = join(localDir, 'perenos.termion')
+    // Окна выбора файла Windows подменяются: тест сам говорит, куда сохранить и что открыть.
+    await app.evaluate(({ dialog }, p) => {
+      globalThis.e2eDialogs = { save: dialog.showSaveDialog, open: dialog.showOpenDialog }
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: p })
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [p] })
+    }, transferPath)
+    try {
+      await win.keyboard.press('Control+,')
+      await win.getByRole('button', { name: 'Выгрузить в файл…' }).click()
+      const ex = win.locator('.modal', { hasText: 'Выгрузить в файл' })
+      await ex.waitFor()
+      if (!(await ex.getByRole('checkbox', { name: /Сохранённые пароли/ }).isChecked())) fail('пароли по умолчанию не выбраны для выгрузки')
+      await ex.getByRole('button', { name: 'Выбрать сессии…' }).click()
+      await ex.locator('.pick-item', { hasText: 'Тестовый сервер' }).waitFor()
+      await ex.getByLabel('Пароль файла').fill('short')
+      await ex.getByRole('button', { name: 'Выгрузить…' }).click()
+      await ex.locator('.fld .err', { hasText: 'Не короче 8 знаков' }).waitFor()
+      await ex.getByLabel('Пароль файла').fill(FILE_PASSWORD)
+      await ex.getByLabel('Ещё раз').fill(FILE_PASSWORD)
+      await shot(win, 'y1-export')
+      await ex.getByRole('button', { name: 'Выгрузить…' }).click()
+      const done = win.locator('.modal', { hasText: 'Файл готов' })
+      await done.waitFor({ timeout: 15_000 })
+      await win.waitForTimeout(300) // окно появляется с анимацией
+      await shot(win, 'y2-export-done')
+      const fileText = readFileSync(transferPath, 'utf8')
+      for (const secret of [PASSWORD, FILE_PASSWORD, 'Тестовый сервер', '127.0.0.1', TEST_USER]) {
+        if (fileText.includes(secret)) fail(`в файле выгрузки открытым текстом: ${secret}`)
+      }
+      if (!JSON.parse(fileText).encrypted) fail('файл выгрузки не зашифрован')
+      await done.getByRole('button', { name: 'Готово' }).click()
+      log('Выгрузка в файл: пароль файла не короче 8 знаков; в файле ни паролей, ни адресов — всё зашифровано')
+
+      // Загрузка: сначала неверный пароль, затем верный; копии — в отдельную папку.
+      await win.keyboard.press('Control+,')
+      await win.getByRole('button', { name: 'Загрузить из файла…' }).click()
+      const im = win.locator('.modal', { hasText: 'Загрузить из файла' })
+      await im.getByLabel('Пароль файла').fill('wrong-password')
+      await im.getByRole('button', { name: 'Открыть' }).click()
+      await im.locator('.fld .err', { hasText: 'Пароль не подходит' }).waitFor({ timeout: 10_000 })
+      await im.getByLabel('Пароль файла').fill(FILE_PASSWORD)
+      await im.getByRole('button', { name: 'Открыть' }).click()
+      await im.locator('.tr-list li', { hasText: 'Тестовый сервер' }).waitFor({ timeout: 10_000 })
+      if (!(await im.locator('.tr-list li', { hasText: 'Тестовый сервер' }).innerText()).includes('уже есть')) fail('повтор не отмечен «уже есть»')
+      await im.getByRole('checkbox', { name: /Не добавлять те, что уже есть/ }).uncheck()
+      if (!(await im.getByRole('checkbox', { name: 'Положить в отдельную папку' }).isChecked())) fail('для непустого списка не предложена отдельная папка')
+      if (await im.getByRole('checkbox', { name: /Настройки и внешний вид/ }).isChecked()) fail('настройки выбраны для загрузки в непустую программу')
+      // Макросы не берём: их копии мешали бы следующим шагам (те ищут макросы по имени).
+      await im.getByRole('checkbox', { name: /^Макросы/ }).uncheck()
+      await im.getByLabel('Название папки').fill('Перенос e2e')
+      await shot(win, 'y3-import-preview')
+      await im.getByRole('button', { name: 'Загрузить', exact: true }).click()
+      const imported = win.locator('.modal', { hasText: 'Загружено' })
+      await imported.waitFor({ timeout: 15_000 })
+      await win.waitForTimeout(300) // окно появляется с анимацией
+      await shot(win, 'y4-import-done')
+      await imported.getByRole('button', { name: 'Готово' }).click()
+
+      // Копия в новой папке подключается без единого вопроса: пароль и ключ сервера перенесены.
+      const isImported = (d) => d.tree.some((n) => n.type === 'folder' && n.name === 'Перенос e2e')
+      const saved = await readJsonWhen(join(dataDir, 'sessions.json'), isImported)
+      const folder = saved.tree.find((n) => n.type === 'folder' && n.name === 'Перенос e2e')
+      if (!folder) fail('папка «Перенос e2e» не сохранена')
+      const copies = []
+      const collect = (nodes) => nodes.forEach((n) => (n.type === 'folder' ? collect(n.children) : copies.push(n)))
+      collect(folder.children)
+      const copy = copies.find((n) => n.name === 'Тестовый сервер')
+      if (!copy) fail('в папке «Перенос e2e» нет копии «Тестового сервера»')
+      await win.locator(`.row.sess[data-id="${copy.id}"]`).dblclick()
+      await waitStatus(win, 'Подключено', 20_000)
+      if (await win.locator('.overlay').count()) fail('копия из файла спросила пароль или ключ сервера')
+      await typeInTerminal(win, 'hello from imported copy')
+      await waitServerLine(server, 'hello from imported copy')
+      await win.keyboard.press('Control+Shift+W')
+
+      await win.locator('.row.folder', { hasText: 'Перенос e2e' }).click({ button: 'right' })
+      await win.locator('.ctx-item', { hasText: 'Удалить' }).click()
+      await win.locator('.modal').getByRole('button', { name: 'Удалить' }).click()
+      await win.locator('.row.folder', { hasText: 'Перенос e2e' }).waitFor({ state: 'detached' })
+      const cleaned = (d) => !isImported(d)
+      if (!cleaned(await readJsonWhen(join(dataDir, 'sessions.json'), cleaned))) fail('папка «Перенос e2e» не удалилась')
+      await win.locator('.tab.is-term', { hasText: 'Тестовый сервер' }).first().click()
+      await waitStatus(win, 'Подключено')
+      log('Загрузка из файла: неверный пароль не открывает; повторы отмечены; копии — в папку; копия подключается без вопросов (пароль и ключ перенесены)')
+    } finally {
+      await app.evaluate(({ dialog }) => {
+        dialog.showSaveDialog = globalThis.e2eDialogs.save
+        dialog.showOpenDialog = globalThis.e2eDialogs.open
+      })
     }
   }
 
@@ -1368,6 +1856,8 @@ try {
   }
   await server.close()
   await server2.close()
+  webPage.closeAllConnections()
+  webPage.close()
   for (const dir of [dataDir, sftpRoot, localDir, keyDir]) {
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })

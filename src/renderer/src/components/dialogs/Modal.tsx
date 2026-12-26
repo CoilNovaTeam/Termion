@@ -27,6 +27,28 @@ export function Modal({ title, subtitle, icon, tone = 'default', width, onCancel
     ;(target ?? root).focus()
   }, [])
 
+  // Фокус пропал (нажатая кнопка исчезла из окна) — Esc и Tab всё равно относятся к верхнему окну.
+  const cancelRef = useRef(onCancel)
+  cancelRef.current = onCancel
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      const root = ref.current
+      const active = document.activeElement
+      if (!root || e.defaultPrevented || (active && active !== document.body)) return
+      const overlays = document.querySelectorAll('.overlay')
+      if (overlays[overlays.length - 1] !== root.parentElement) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        cancelRef.current()
+      } else if (e.key === 'Tab') {
+        e.preventDefault()
+        root.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault()

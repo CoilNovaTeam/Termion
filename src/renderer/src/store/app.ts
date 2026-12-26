@@ -5,6 +5,7 @@ import type {
   ConnInfo,
   ConnState,
   EolId,
+  ImportPreview,
   LocalShell,
   Macro,
   MacroScope,
@@ -22,7 +23,8 @@ import type {
   TransferJob,
   TreeNode,
   TunnelStatus,
-  UsageMap
+  UsageMap,
+  WebAuthRequest
 } from '@shared/types'
 import { DEFAULT_SETTINGS } from '@shared/validate'
 import type { IconName } from '../components/Icon'
@@ -81,7 +83,34 @@ export interface EditorTab {
   lines: number
 }
 
-export type Tab = TerminalTab | EditorTab
+/** Службы systemd и контейнеры Docker сервера — через подключение вкладки-терминала. */
+export interface ServicesTab {
+  kind: 'services'
+  id: string
+  /** Вкладка-терминал, через подключение которой идут команды. */
+  ownerId: string
+  title: string
+}
+
+/** Веб-панель сервера: страница, все запросы которой идут через подключение вкладки-терминала. */
+export interface WebTab {
+  kind: 'web'
+  id: string
+  /** Вкладка-терминал, через подключение которой открыта страница. */
+  ownerId: string
+  sessionId: string
+  /** Заголовок страницы (или название сохранённой панели, пока страница не загрузилась). */
+  title: string
+  /** С какого адреса открыли. */
+  start: string
+  /** Текущий адрес (как его видит сервер). */
+  url: string
+  /** Открыта из сохранённых в сессии. */
+  linkId: string | null
+  loading: boolean
+}
+
+export type Tab = TerminalTab | EditorTab | ServicesTab | WebTab
 
 export type FileEdit = { mode: 'newfile' | 'newdir'; parent: string } | { mode: 'rename'; path: string }
 
@@ -142,6 +171,16 @@ export type DialogState =
   | { type: 'proxy-create'; sessionId: string | null; back?: 'proxies' }
   /** Добавить свой прокси или изменить сохранённый. */
   | { type: 'proxy-edit'; editId: string | null; back?: 'proxies' }
+  /** Диагностика подключения к серверу сессии. */
+  | { type: 'diagnose'; sessionId: string }
+  /** Выгрузка данных в файл для другого компьютера. */
+  | { type: 'export' }
+  /** Загрузка из открытого файла переноса. */
+  | { type: 'import'; preview: ImportPreview }
+  /** Веб-панели сервера: адрес, найденные на сервере страницы и сохранённые. */
+  | { type: 'web'; sessionId: string }
+  /** Сохранить веб-панель в сессии или изменить сохранённую. */
+  | { type: 'web-link'; sessionId: string; editId: string | null; name: string; url: string; back?: 'web' }
 
 export interface MenuItem {
   label: string
@@ -223,6 +262,8 @@ export interface AppState {
   /** Какой макрос сейчас печатается в какой вкладке (tabId → id макроса). */
   macroRuns: Record<string, string>
   prompts: PromptRequest[]
+  /** Страницы веб-панелей спрашивают логин и пароль. */
+  webAuth: WebAuthRequest[]
   dialog: DialogState | null
   menu: MenuState | null
   toasts: Toast[]
@@ -260,6 +301,7 @@ export const useApp = create<AppState>(() => ({
   proxies: [],
   macroRuns: {},
   prompts: [],
+  webAuth: [],
   dialog: null,
   menu: null,
   toasts: [],
@@ -271,6 +313,10 @@ export const setState = useApp.setState
 
 export const isTerminal = (tab: Tab | undefined | null): tab is TerminalTab => tab?.kind === 'terminal'
 export const isEditor = (tab: Tab | undefined | null): tab is EditorTab => tab?.kind === 'editor'
+export const isServices = (tab: Tab | undefined | null): tab is ServicesTab => tab?.kind === 'services'
+export const isWeb = (tab: Tab | undefined | null): tab is WebTab => tab?.kind === 'web'
+/** Вкладка, которая живёт подключением терминала (файл, службы, веб-панель): закрывается вместе с ним. */
+export const ownerOf = (tab: Tab | undefined | null): string | null => (tab && tab.kind !== 'terminal' ? tab.ownerId : null)
 
 /** Вкладка-терминал, чьи файлы показывать: активная SSH-вкладка или владелец активного редактора. */
 export function filesTabId(state: Pick<AppState, 'tabs' | 'activeTabId'>): string | null {

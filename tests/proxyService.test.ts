@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { IPC } from '../src/shared/ipc'
 import type { ConnState, PromptPayload, ProxyProgress, SessionNode } from '../src/shared/types'
 import { newId } from '../src/shared/tree'
-import { INSTALL_MARK, REMOVE_MARK, SUDO_CHECK, SUDO_RUN } from '../src/main/proxy/provision'
+import { CHANGE_MARK, INSTALL_MARK, REMOVE_MARK, SUDO_CHECK, SUDO_RUN } from '../src/main/proxy/provision'
 import { ProxyService } from '../src/main/proxy/service'
 import { ConnectionManager, type Owner } from '../src/main/ssh/manager'
 import { createRouter } from '../src/main/ssh/route'
@@ -18,6 +18,7 @@ import { SshSession } from '../src/main/ssh/session'
 import { ProxiesStore } from '../src/main/store/proxies'
 import { SecretsStore } from '../src/main/store/secrets'
 import {
+  FAKE_CHANGE_MARK,
   FAKE_INSTALL_MARK,
   FAKE_REMOVE_MARK,
   FAKE_SUDO_CHECK,
@@ -132,6 +133,7 @@ describe('пометки скриптов совпадают с тестовым
   it('установка, удаление и команды sudo', () => {
     expect(FAKE_INSTALL_MARK).toBe(INSTALL_MARK)
     expect(FAKE_REMOVE_MARK).toBe(REMOVE_MARK)
+    expect(FAKE_CHANGE_MARK).toBe(CHANGE_MARK)
     expect(FAKE_SUDO_CHECK).toBe(SUDO_CHECK)
     expect(FAKE_SUDO_RUN).toBe(SUDO_RUN)
   })
@@ -234,6 +236,42 @@ describe.skipIf(!python)('прокси на сервере: создание, п
     expect(h.proxies.list).toHaveLength(1)
     expect(await h.service.uninstall(h.owner, ok.result.proxy!.id, sudo)).toEqual({ problem: null, message: null })
     expect(h.server.proxies.size).toBe(0)
+  })
+
+  it('смена логина и пароля на сервере: с паролем sudo, старый пароль больше не подходит', async () => {
+    const sudo = 'sudo-pass-42'
+    const h = await harness({ uid: 1000, sudoPassword: sudo })
+    const { result, port } = await create(h, { sudoPassword: sudo })
+    expect(result.problem, result.message ?? '').toBeNull()
+    const id = result.proxy!.id
+    const NEW_PASSWORD = 'Nw-4h8s2-Lp9x'
+
+    const ask = await h.service.changeLogin(h.owner, { id, username: 'admin', password: NEW_PASSWORD })
+    expect(ask).toMatchObject({ problem: 'sudo-password', proxy: null })
+    expect(h.secrets.getProxyPassword(id)).toBe(PROXY_PASSWORD)
+    const changed = await h.service.changeLogin(h.owner, { id, username: 'admin', password: NEW_PASSWORD, sudoPassword: sudo })
+    expect(changed.problem, changed.message ?? '').toBeNull()
+    expect(changed.proxy).toMatchObject({ id, username: 'admin', port, hasPassword: true })
+    expect(h.proxies.find(id)?.username).toBe('admin')
+    expect(h.secrets.getProxyPassword(id)).toBe(NEW_PASSWORD)
+    // На сервер новый пароль уходит только хешем.
+    const change = h.server.execs.find((e) => e.stdin.includes(CHANGE_MARK))
+    expect(change?.stdin).toContain(`UNIT=termion-proxy-${port}`)
+    expect(change?.stdin.slice(sudo.length + 1)).not.toContain(NEW_PASSWORD)
+
+    // Прокси перезапущен: новый логин и пароль работают, старые — нет.
+    const draft = { id, kind: 'socks5', host: '127.0.0.1', port, username: 'admin', password: null }
+    expect(await h.service.check(draft, null)).toMatchObject({ ok: true })
+    expect(await h.service.check({ ...draft, username: 'tq', password: PROXY_PASSWORD }, null)).toMatchObject({ ok: false, code: 'auth' })
+
+    // Окно прокси, открытое до смены, сохраняет название — логин и пароль остаются новыми.
+    await h.service.save({ id, name: 'Переименован', kind: 'socks5', host: '127.0.0.1', port, username: 'tq', password: 'stale-old-pass' })
+    expect(h.proxies.find(id)).toMatchObject({ name: 'Переименован', username: 'admin' })
+    expect(h.secrets.getProxyPassword(id)).toBe(NEW_PASSWORD)
+
+    // Слишком простой пароль и чужой прокси — отказ ещё до сервера.
+    await expect(h.service.changeLogin(h.owner, { id, username: 'admin', password: '123' })).rejects.toThrow()
+    await expect(h.service.changeLogin(h.owner, { id: 'nope', username: 'admin', password: NEW_PASSWORD })).rejects.toThrow(/не найден/)
   })
 
   it('sudo без пароля и пользователь без прав', async () => {

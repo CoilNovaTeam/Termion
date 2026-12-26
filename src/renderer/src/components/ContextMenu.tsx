@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { hideMenu } from '../store/actions'
 import { useApp, type MenuItem } from '../store/app'
 import { Icon } from './Icon'
@@ -8,6 +9,22 @@ export function ContextMenu() {
   const ref = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState({ x: 0, y: 0 })
   const [focus, setFocus] = useState(-1)
+  const returnTo = useRef<HTMLElement | null>(null)
+  const open = menu !== null
+
+  // Когда меню закрылось, фокус возвращается туда, где был, например в окно, из которого меню открыли
+  // (иначе Esc и Tab в этом окне перестают работать). Если фокус уже ушёл в другое место, меню его не трогает.
+  useLayoutEffect(() => {
+    if (!open) return
+    const prev = document.activeElement
+    returnTo.current = prev instanceof HTMLElement && prev !== document.body ? prev : null
+    return () => {
+      const back = returnTo.current
+      returnTo.current = null
+      const now = document.activeElement
+      if (back?.isConnected && (!now || now === document.body)) back.focus({ preventScroll: true })
+    }
+  }, [open])
 
   // Меню не должно вылезать за край окна.
   useLayoutEffect(() => {
@@ -66,7 +83,8 @@ export function ContextMenu() {
     e.stopPropagation()
   }
 
-  return (
+  // Прямо в body, как и окна: иначе меню, открытое из окна, оказывается под его затемнением.
+  return createPortal(
     <div ref={ref} className="ctx" role="menu" tabIndex={-1} style={{ left: pos.x, top: pos.y }} onKeyDown={onKey} onContextMenu={(e) => e.preventDefault()}>
       {items.map((item, i) =>
         item === 'separator' ? (
@@ -97,6 +115,7 @@ export function ContextMenu() {
           </button>
         )
       )}
-    </div>
+    </div>,
+    document.body
   )
 }

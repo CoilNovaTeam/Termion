@@ -20,11 +20,14 @@ import type {
   TerminalFont,
   ThemeChoice,
   ThemeId,
+  SessionFallback,
   SessionRoute,
   TreeNode,
   Tunnel,
-  TunnelKind
+  TunnelKind,
+  WebLink
 } from './types'
+import { normalizeWebUrl } from './web'
 import { hotkeyProblem } from './hotkeys'
 
 export const LIMITS = {
@@ -48,7 +51,9 @@ export const LIMITS = {
   /** Логин и пароль прокси: в SOCKS5 на каждый не больше 255 байт. */
   proxySecret: 255,
   /** Сколько серверов может стоять в маршруте друг за другом. */
-  routeHops: 4
+  routeHops: 4,
+  /** Сохранённых веб-панелей у одной сессии. */
+  webLinks: 30
 } as const
 
 export const SERVER_MARKS: readonly ServerMark[] = ['prod', 'test', 'dev']
@@ -188,6 +193,13 @@ export function checkSession(raw: unknown): SessionNode | string {
     if (via.type === 'jump' && via.sessionId === raw.id) return 'сессия не может подключаться через саму себя'
     session.via = via
   }
+  if (raw.fallback !== undefined && raw.fallback !== null) {
+    const fallback = isObject(raw.fallback) && raw.fallback.type === 'direct' ? ({ type: 'direct' } as const) : checkRoute(raw.fallback)
+    if (!fallback) return 'некорректный запасной путь'
+    if (fallback.type === 'jump' && fallback.sessionId === raw.id) return 'сессия не может подключаться через саму себя'
+    // Запасной путь, совпадающий с основным, бессмысленен — просто не сохраняем его.
+    if (!sameRoute(fallback, session.via)) session.fallback = fallback
+  }
   if (raw.tunnels !== undefined) {
     if (!Array.isArray(raw.tunnels) || raw.tunnels.length > LIMITS.tunnels) return 'некорректный список туннелей'
     const tunnels: Tunnel[] = []
@@ -201,10 +213,43 @@ export function checkSession(raw: unknown): SessionNode | string {
     }
     if (tunnels.length) session.tunnels = tunnels
   }
+  if (raw.web !== undefined) {
+    if (!Array.isArray(raw.web) || raw.web.length > LIMITS.webLinks) return 'некорректный список веб-панелей'
+    const web: WebLink[] = []
+    const ids = new Set<string>()
+    for (const item of raw.web) {
+      const link = checkWebLink(item)
+      if (typeof link === 'string') return `веб-панель: ${link}`
+      if (ids.has(link.id)) return 'веб-панель: повтор идентификатора'
+      ids.add(link.id)
+      web.push(link)
+    }
+    if (web.length) session.web = web
+  }
   return session
 }
 
+/** Сохранённая веб-панель сессии: название и адрес (как его видит сервер). */
+export function checkWebLink(raw: unknown): WebLink | string {
+  if (!isObject(raw)) return 'запись повреждена'
+  if (!isValidId(raw.id)) return 'некорректный идентификатор'
+  const name = normalizeName(raw.name)
+  if (!name) return 'некорректное название'
+  const url = normalizeWebUrl(raw.url)
+  if (!url) return 'некорректный адрес'
+  return { id: raw.id, name, url }
+}
+
 /** Маршрут сессии: через прокси или через другой сервер. */
+/** Один и тот же путь? undefined и { type: 'direct' } — оба «напрямую». */
+export function sameRoute(a: SessionFallback | undefined | null, b: SessionFallback | undefined | null): boolean {
+  const x = a && a.type !== 'direct' ? a : null
+  const y = b && b.type !== 'direct' ? b : null
+  if (!x || !y) return !x && !y
+  if (x.type === 'proxy') return y.type === 'proxy' && x.proxyId === y.proxyId
+  return y.type === 'jump' && x.sessionId === y.sessionId
+}
+
 export function checkRoute(raw: unknown): SessionRoute | null {
   if (!isObject(raw)) return null
   if (raw.type === 'proxy' && isValidId(raw.proxyId)) return { type: 'proxy', proxyId: raw.proxyId }
@@ -229,6 +274,13 @@ export function proxyPasswordProblem(v: string): string | null {
   if (utf8Length(v) > LIMITS.proxySecret) return 'Слишком длинный пароль'
   if (CONTROL_RE.test(v)) return 'В пароле есть недопустимые символы'
   return null
+}
+
+/** Пароль прокси Termion на сервере: он открыт в интернет, поэтому не короче 8 символов. */
+export function managedProxyPasswordProblem(v: string): string | null {
+  const base = proxyPasswordProblem(v)
+  if (base) return base
+  return [...v].length < 8 ? 'Пароль прокси на сервере — не короче 8 символов' : null
 }
 
 function checkManaged(raw: unknown): ManagedProxy | null {

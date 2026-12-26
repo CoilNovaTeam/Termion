@@ -5,11 +5,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { findSession, newId, walk } from '@shared/tree'
 import type { ProxyCreateResult, ProxyItem, ProxyStepId, SessionNode } from '@shared/types'
-import { normalizeName, normalizePort, normalizeProxyUser, proxyPasswordProblem } from '@shared/validate'
+import { normalizeName, normalizePort, normalizeProxyUser, managedProxyPasswordProblem } from '@shared/validate'
 import { api, errorText } from '../../api'
 import { closeDialog, copyText, openDialog, toast } from '../../store/actions'
 import { getState, useApp } from '../../store/app'
-import { addCreatedProxy, generateProxyPassword, proxyUrl, randomProxyPort, setRoutes } from '../../store/proxies'
+import { addCreatedProxy, generateProxyPassword, proxyAddress, proxyUrl, proxyUrlMasked, randomProxyPort, setRoutes } from '../../store/proxies'
 import { Icon, type IconName } from '../Icon'
 import { SessionPicker } from '../SessionPicker'
 import { Modal } from './Modal'
@@ -47,18 +47,20 @@ function serverOptions(tree: ReturnType<typeof getState>['tree']): { session: Se
   return out
 }
 
-function CopyRow({ label, value, secret }: { label: string; value: string; secret?: boolean }) {
-  const [visible, setVisible] = useState(!secret)
+/** Строка «что — значение — копировать»; shown — как показать значение (например, со скрытым паролем). */
+function CopyRow({ label, value, shown = value, copied, eye }: { label: string; value: string; shown?: string; copied: string; eye?: { on: boolean; toggle: () => void } }) {
   return (
     <div className="pc-copy">
       <span className="pc-copy-label">{label}</span>
-      <span className="pc-copy-value mono">{visible ? value : '•'.repeat(Math.min(value.length, 20))}</span>
-      {secret && (
-        <button className="icon-btn" title={visible ? 'Скрыть' : 'Показать'} onClick={() => setVisible((v) => !v)}>
-          <Icon name={visible ? 'eyeOff' : 'eye'} />
+      <span className="pc-copy-value mono" title={shown}>
+        {shown}
+      </span>
+      {eye && (
+        <button className="icon-btn" title={eye.on ? 'Скрыть пароль' : 'Показать пароль'} aria-label={eye.on ? 'Скрыть пароль' : 'Показать пароль'} onClick={eye.toggle}>
+          <Icon name={eye.on ? 'eyeOff' : 'eye'} />
         </button>
       )}
-      <button className="icon-btn" title="Копировать" onClick={() => copyText(value, `${label} — скопировано`)}>
+      <button className="icon-btn" title={`Копировать: ${label}`} aria-label={`Копировать: ${label}`} onClick={() => copyText(value, copied)}>
         <Icon name="copy" />
       </button>
     </div>
@@ -89,6 +91,7 @@ export function ProxyCreateDialog({ sessionId, back }: { sessionId: string | nul
   const [created, setCreated] = useState<ProxyItem | null>(null)
   const [sudo, setSudo] = useState('')
   const [users, setUsers] = useState<Set<string>>(() => new Set())
+  const [showSecret, setShowSecret] = useState(false)
   const jobRef = useRef<string | null>(null)
   const mounted = useRef(true)
 
@@ -111,7 +114,7 @@ export function ProxyCreateDialog({ sessionId, back }: { sessionId: string | nul
     server: server ? null : 'Выберите сервер',
     port: p && p >= 1024 ? null : 'Порт — число от 1024 до 65535',
     username: u ? null : 'Логин без пробелов и двоеточия',
-    password: proxyPasswordProblem(password),
+    password: managedProxyPasswordProblem(password),
     name: name.trim() && !normalizeName(name) ? 'Название слишком длинное' : null
   }
   const bad = Object.values(errors).some(Boolean)
@@ -212,14 +215,29 @@ export function ProxyCreateDialog({ sessionId, back }: { sessionId: string | nul
             </p>
           )}
           <div className="pc-copies">
-            <CopyRow label="SOCKS5" value={proxyUrl(created, 'socks5')} />
-            <CopyRow label="HTTP" value={proxyUrl(created, 'http')} />
-            <CopyRow label="Логин" value={created.username} />
-            <CopyRow label="Пароль" value={password} secret />
+            {(['socks5', 'http'] as const).map((scheme) => (
+              <CopyRow
+                key={scheme}
+                label={scheme === 'socks5' ? 'SOCKS5' : 'HTTP'}
+                value={proxyUrl(created, scheme, password)}
+                shown={showSecret ? proxyUrl(created, scheme, password) : proxyUrlMasked(created, scheme)}
+                copied={`Ссылка ${scheme === 'socks5' ? 'SOCKS5' : 'HTTP'} с логином и паролем скопирована`}
+              />
+            ))}
+            <CopyRow label="Адрес" value={proxyAddress(created)} copied="Адрес и порт скопированы" />
+            <CopyRow label="Логин" value={created.username} copied="Логин скопирован" />
+            <CopyRow
+              label="Пароль"
+              value={password}
+              shown={showSecret ? password : '•'.repeat(Math.min(password.length, 20))}
+              copied="Пароль скопирован"
+              eye={{ on: showSecret, toggle: () => setShowSecret((v) => !v) }}
+            />
           </div>
           <span className="pc-hint">
             <Icon name="lock" size={13} />
-            Пароль сохранён в защищённом хранилище Windows — его всегда можно скопировать в окне «Прокси».
+            Ссылки SOCKS5 и HTTP копируются целиком, с логином и паролем, — их можно сразу вставить в программу или браузер. Пароль сохранён в защищённом
+            хранилище Windows, скопировать его можно и позже, в окне «Прокси».
           </span>
           <div className="fld">
             <span className="fld-label">Подключать через этот прокси</span>

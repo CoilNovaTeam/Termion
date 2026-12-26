@@ -15,6 +15,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import type { Client } from 'ssh2'
 import type { ProxyCreateProblem, ProxyStepId } from '@shared/types'
 import { PROXY_UNIT_RE } from '@shared/validate'
+import { run, type Privilege } from '../ssh/remoteExec'
 import rawProxySource from './termion-proxy.py?raw'
 
 /** Текст скрипта прокси с переводами строк Linux, даже если файл попал в сборку с CRLF. */
@@ -25,8 +26,9 @@ export const PROXY_CONFIG_DIR = '/etc/termion-proxy'
 /** Пометка в начале скрипта установки (по ней тестовый сервер узнаёт установку). */
 export const INSTALL_MARK = '# termion-proxy install'
 export const REMOVE_MARK = '# termion-proxy remove'
+export const CHANGE_MARK = '# termion-proxy change'
+export { obtainPrivilege, run, SUDO_CHECK, SUDO_RUN, type Privilege, type PrivilegeResult } from '../ssh/remoteExec'
 
-const RUN_TIMEOUT = 15_000
 const INSTALL_TIMEOUT = 180_000
 const LOG_LINES = 60
 
@@ -146,6 +148,58 @@ say "DONE"
 `
 }
 
+/**
+ * Сменить логин и пароль прокси: новые настройки и свежий скрипт прокси, перезапуск службы.
+ * Если с новыми настройками служба не запустилась — вернуть старые и запустить снова.
+ */
+export function changeScript(opts: { unit: string; config: string }): string {
+  const { unit, config } = opts
+  if (!PROXY_UNIT_RE.test(unit)) throw new Error('Некорректное имя службы прокси.')
+  const conf = `${PROXY_CONFIG_DIR}/${unit}.json`
+  const script = `${PROXY_SCRIPT_DIR}/termion-proxy.py`
+  return `${CHANGE_MARK}
+set -u
+UNIT=${unit}
+say() { printf '@@%s\\n' "$*"; }
+fail() { say "FAIL $1"; exit 0; }
+[ "$(id -u)" = 0 ] || fail not-root
+[ -f /etc/systemd/system/$UNIT.service ] && [ -f ${conf} ] || fail missing
+
+say "STEP change"
+umask 022
+${heredoc(`${script}.new`, proxySource, 'TERMION_PY')}mv -f ${script}.new ${script} || fail failed
+umask 077
+cp -p ${conf} ${conf}.old || fail failed
+${heredoc(`${conf}.new`, config, 'TERMION_CONF')}chmod 600 ${conf}.new && mv -f ${conf}.new ${conf} || fail failed
+
+say "STEP restart"
+systemctl restart "$UNIT" >/dev/null 2>&1
+sleep 1
+if ! systemctl is-active --quiet "$UNIT"; then
+  journalctl -u "$UNIT" -n 15 --no-pager 2>&1 | sed 's/^/@@LOG /'
+  mv -f ${conf}.old ${conf}
+  systemctl restart "$UNIT" >/dev/null 2>&1
+  fail start
+fi
+rm -f ${conf}.old
+say "DONE"
+`
+}
+
+/** Выполнить смену логина и пароля. */
+export async function runChange(client: Client, privilege: Privilege, script: string): Promise<{ ok: boolean; problem: 'missing' | 'start' | 'failed' | 'no-sudo' | null; log: string }> {
+  const res = await run(client, privilege.command, privilege.prefix + script, 60_000)
+  const fail = /^@@FAIL (\S+)/m.exec(res.out)?.[1]
+  const log = res.out
+    .split('\n')
+    .filter((l) => l.startsWith('@@LOG '))
+    .map((l) => l.slice(6))
+    .join('\n')
+  if (/^@@DONE$/m.test(res.out) && !fail) return { ok: true, problem: null, log }
+  const problem = fail === 'missing' || fail === 'start' ? fail : fail === 'not-root' ? 'no-sudo' : 'failed'
+  return { ok: false, problem, log: log || res.out.slice(-4000) }
+}
+
 export function removeScript(opts: { unit: string; port: number; firewall: 'ufw' | 'firewalld' | null }): string {
   const { unit, port, firewall } = opts
   if (!PROXY_UNIT_RE.test(unit)) throw new Error('Некорректное имя службы прокси.')
@@ -173,78 +227,6 @@ say "DONE"
 }
 
 // ---------- выполнение на сервере ----------
-
-interface RunResult {
-  code: number | null
-  out: string
-}
-
-/** Выполнить команду; stdin — текст для неё (закрывается после записи). */
-export function run(client: Client, command: string, stdin = '', timeout = RUN_TIMEOUT, onLine?: (line: string) => void): Promise<RunResult> {
-  return new Promise<RunResult>((resolve, reject) => {
-    client.exec(command, (err, stream) => {
-      if (err) return reject(err)
-      let out = ''
-      let pending = ''
-      let code: number | null = null
-      const timer = setTimeout(() => {
-        stream.close()
-        reject(new Error('Сервер слишком долго не отвечал.'))
-      }, timeout)
-      const take = (chunk: Buffer) => {
-        const text = chunk.toString('utf8')
-        out += text
-        if (out.length > 256 * 1024) out = out.slice(-128 * 1024)
-        if (!onLine) return
-        pending += text
-        const lines = pending.split('\n')
-        pending = lines.pop() ?? ''
-        for (const line of lines) onLine(line.replace(/\r$/, ''))
-      }
-      stream.on('data', take)
-      stream.stderr.on('data', take)
-      stream.on('exit', (c: number | null) => {
-        code = c
-      })
-      stream.on('close', () => {
-        clearTimeout(timer)
-        if (onLine && pending) onLine(pending)
-        resolve({ code, out })
-      })
-      stream.end(stdin)
-    })
-  })
-}
-
-export interface Privilege {
-  /** Команда запуска скрипта с правами root. */
-  command: string
-  /** Что подать на stdin перед скриптом (пароль sudo). */
-  prefix: string
-}
-
-/** Команды получения прав (по ним же их узнаёт тестовый сервер). */
-export const SUDO_CHECK = "sudo -k -S -p '' -v"
-export const SUDO_RUN = "sudo -k -S -p '' sh -s"
-
-export type PrivilegeResult = { ok: true; privilege: Privilege } | { ok: false; problem: ProxyCreateProblem }
-
-/** Как получить права root: вход под root, sudo без пароля, sudo с паролем. */
-export async function obtainPrivilege(client: Client, sudoPassword?: string): Promise<PrivilegeResult> {
-  const id = await run(client, 'id -u')
-  if (id.out.trim() === '0') return { ok: true, privilege: { command: 'sh -s', prefix: '' } }
-  const hasSudo = await run(client, "sh -c 'command -v sudo'")
-  if (hasSudo.code !== 0) return { ok: false, problem: 'no-sudo' }
-  const free = await run(client, 'sudo -n true')
-  if (free.code === 0) return { ok: true, privilege: { command: 'sudo -n sh -s', prefix: '' } }
-  if (!sudoPassword) return { ok: false, problem: 'sudo-password' }
-  // Сначала проверяем пароль отдельно: иначе при неверном sudo съел бы строки скрипта как новые попытки.
-  // -k — не верить запомненному входу: sudo обязательно прочитает пароль первой строкой stdin,
-  // и пароль никогда не попадёт в оболочку как команда.
-  const check = await run(client, SUDO_CHECK, sudoPassword + '\n')
-  if (check.code !== 0) return { ok: false, problem: /not in the sudoers|is not allowed|не разрешено/i.test(check.out) ? 'no-sudo' : 'sudo-wrong' }
-  return { ok: true, privilege: { command: SUDO_RUN, prefix: sudoPassword + '\n' } }
-}
 
 export interface InstallOutcome {
   ok: boolean

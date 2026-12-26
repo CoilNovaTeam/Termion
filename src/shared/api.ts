@@ -11,6 +11,15 @@ import type {
   PromptRequest,
   PromptResponse,
   ProxyCheckResult,
+  DiagReport,
+  DiagRequest,
+  ExportRequest,
+  ExportResult,
+  ImportPreview,
+  ImportRequest,
+  ImportResult,
+  ProxyChangeRequest,
+  ProxyChangeResult,
   ProxyCreateProblem,
   ProxyCreateRequest,
   ProxyCreateResult,
@@ -28,6 +37,13 @@ import type {
   SshInfoEvent,
   SshNoticeEvent,
   ServerStats,
+  ServiceActionRequest,
+  ServiceActionResult,
+  ServiceFollowEvent,
+  ServiceFollowRequest,
+  ServiceLogRequest,
+  ServiceLogResult,
+  ServicesSnapshot,
   SshStateEvent,
   SshTunnelEvent,
   StatsMode,
@@ -35,7 +51,15 @@ import type {
   TreeNode,
   TunnelStatus,
   UploadSource,
-  UsageSnapshot
+  UsageSnapshot,
+  WebAttachResult,
+  WebAuthRequest,
+  WebDownloadEvent,
+  WebKeyEvent,
+  WebProblem,
+  WebScanResult,
+  WebWindowEvent,
+  WebZoomEvent
 } from './types'
 
 export type Unsubscribe = () => void
@@ -140,9 +164,68 @@ export interface TermionApi {
     create(req: ProxyCreateRequest): Promise<ProxyCreateResult>
     /** Удалить прокси Termion с сервера и из списка. */
     uninstall(id: string, sudoPassword?: string): Promise<{ problem: ProxyCreateProblem | null; message: string | null }>
+    /** Сменить логин и пароль прокси Termion на сервере (служба перезапускается). */
+    changeLogin(req: ProxyChangeRequest): Promise<ProxyChangeResult>
     /** Отменить создание, пока идёт вход на сервер. */
     cancel(jobId: string): void
     onProgress(cb: (p: ProxyProgress) => void): Unsubscribe
+  }
+  /** Службы systemd и контейнеры Docker сервера вкладки. */
+  services: {
+    /** Список; пароль sudo — если Docker виден только с правами администратора. */
+    list(connId: string, sudoPassword?: string): Promise<ServicesSnapshot>
+    action(req: ServiceActionRequest): Promise<ServiceActionResult>
+    logs(req: ServiceLogRequest): Promise<ServiceLogResult>
+    /** Следить за журналом: строки — в onLog с тем же jobId. */
+    follow(req: ServiceFollowRequest): Promise<void>
+    stopFollow(connId: string, jobId: string): void
+    onLog(cb: (e: ServiceFollowEvent) => void): Unsubscribe
+  }
+  /** Перенос на другой компьютер: выгрузка в файл .termion и загрузка из него. */
+  transfer: {
+    /** Спросить, куда сохранить, и выгрузить. null — пользователь передумал. */
+    export(req: ExportRequest): Promise<ExportResult | null>
+    /** Спросить, какой файл открыть. null — пользователь передумал. */
+    open(): Promise<ImportPreview | null>
+    /** Расшифровать открытый файл паролем. */
+    unlock(token: string, password: string): Promise<ImportPreview>
+    apply(req: ImportRequest): Promise<ImportResult>
+    /** Закрыть открытый файл, ничего не загружая. */
+    discard(token: string): void
+  }
+  /**
+   * Веб-панели серверов: страница открывается во вкладке, все её запросы идут через
+   * подключение вкладки-терминала (как будто браузер запущен на самом сервере).
+   */
+  web: {
+    /** Вкладка веб-панели открылась: подготовить путь через сервер её сессии. */
+    attach(tabId: string, connId: string): Promise<WebAttachResult>
+    /** Вкладка закрылась: последняя вкладка сервера закрывает и путь через него. */
+    detach(tabId: string): void
+    /** Найти на сервере веб-страницы (что слушает порты и отвечает по HTTP). */
+    scan(sessionId: string, jobId: string): Promise<WebScanResult>
+    cancelScan(jobId: string): void
+    /** Почему не открылся адрес (по последней попытке соединиться через сервер). */
+    problem(tabId: string, url: string): Promise<WebProblem | null>
+    /** Открыть страницу в браузере компьютера (через порт на 127.0.0.1); ответ — открытый адрес. */
+    external(tabId: string, url: string): Promise<string>
+    /** Забыть входы, cookies и сохранённые данные страниц этого сервера. */
+    forget(sessionId: string): Promise<void>
+    /** Ответ на запрос логина и пароля страницы; null — отказ. */
+    authReply(id: string, credentials: { username: string; password: string } | null): void
+    onAuth(cb: (req: WebAuthRequest) => void): Unsubscribe
+    onAuthCancel(cb: (id: string) => void): Unsubscribe
+    onKey(cb: (e: WebKeyEvent) => void): Unsubscribe
+    onWindow(cb: (e: WebWindowEvent) => void): Unsubscribe
+    onDownload(cb: (e: WebDownloadEvent) => void): Unsubscribe
+    onZoom(cb: (e: WebZoomEvent) => void): Unsubscribe
+  }
+  /** Диагностика подключения к серверу сессии (без входа на сам сервер). */
+  diag: {
+    /** Проверить пути до сервера; ход — в onProgress, итог — в ответе. */
+    run(req: DiagRequest): Promise<DiagReport>
+    cancel(jobId: string): void
+    onProgress(cb: (r: DiagReport) => void): Unsubscribe
   }
   /** Обзор серверов на стартовом экране. */
   monitor: {

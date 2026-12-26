@@ -1,5 +1,6 @@
 import { useApp } from '../../store/app'
 import { ConfirmDialog } from './ConfirmDialog'
+import { DiagnoseDialog } from './DiagnoseDialog'
 import { CloseAppDialog, ConflictDialog, MoveDialog, UnsavedDialog } from './FileDialogs'
 import { FolderDialog } from './FolderDialog'
 import { HotkeysDialog } from './HotkeysDialog'
@@ -11,10 +12,13 @@ import { ProxyEditDialog } from './ProxyEditDialog'
 import { SessionDialog } from './SessionDialog'
 import { SettingsDialog } from './SettingsDialog'
 import { TunnelsDialog } from './TunnelsDialog'
+import { ExportDialog, ImportDialog } from './TransferDialogs'
+import { WebAuthDialog, WebLinkDialog, WebOpenDialog } from './WebDialogs'
 
 export function DialogHost() {
   const dialog = useApp((s) => s.dialog)
   const prompt = useApp((s) => s.prompts[0])
+  const webAuth = useApp((s) => s.webAuth[0])
   return (
     <>
       {dialog?.type === 'session' && <SessionDialog key={`s-${dialog.editId}`} editId={dialog.editId} parentId={dialog.parentId} />}
@@ -31,6 +35,15 @@ export function DialogHost() {
       {dialog?.type === 'proxies' && <ProxiesDialog />}
       {dialog?.type === 'proxy-create' && <ProxyCreateDialog key={`pc-${dialog.sessionId}`} sessionId={dialog.sessionId} back={dialog.back} />}
       {dialog?.type === 'proxy-edit' && <ProxyEditDialog key={`pe-${dialog.editId}`} editId={dialog.editId} back={dialog.back} />}
+      {dialog?.type === 'diagnose' && <DiagnoseDialog key={`dg-${dialog.sessionId}`} sessionId={dialog.sessionId} />}
+      {dialog?.type === 'export' && <ExportDialog />}
+      {dialog?.type === 'import' && <ImportDialog key={`im-${dialog.preview.token}`} preview={dialog.preview} />}
+      {dialog?.type === 'web' && <WebOpenDialog key={`wb-${dialog.sessionId}`} sessionId={dialog.sessionId} />}
+      {dialog?.type === 'web-link' && (
+        <WebLinkDialog key={`wl-${dialog.editId}-${dialog.url}`} sessionId={dialog.sessionId} editId={dialog.editId} name={dialog.name} url={dialog.url} back={dialog.back} />
+      )}
+      {/* Страница веб-панели спрашивает логин и пароль — тоже поверх окон: она ждёт ответа. */}
+      {webAuth && !prompt && <WebAuthDialog key={webAuth.id} req={webAuth} />}
       {/* Вопросы от SSH — поверх любых окон: подключение ждёт ответа. */}
       {prompt && <PromptDialog key={prompt.promptId} prompt={prompt} />}
     </>

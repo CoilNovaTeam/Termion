@@ -31,6 +31,10 @@ import type { MonitorHistory } from './monitor/history'
 import type { MonitorHub } from './monitor/hub'
 import type { UsageStore } from './store/usage'
 import type { ProxyService } from './proxy/service'
+import type { Diagnostics } from './ssh/diagnose'
+import { TRANSFER_EXT, type TransferService } from './store/transfer'
+import type { WebPanels } from './web/panels'
+import { scanServer } from './web/scan'
 
 export interface IpcContext {
   isTrusted(sender: Electron.WebContents): boolean
@@ -50,6 +54,9 @@ export interface IpcContext {
   history: MonitorHistory
   usage: UsageStore
   proxies: ProxyService
+  diagnostics: Diagnostics
+  web: WebPanels
+  transfer: TransferService
 }
 
 /** Список id сессий из окна: только корректные, без повторов и не больше разумного. */
@@ -209,6 +216,47 @@ export function registerIpc(ctx: IpcContext): void {
     ctx.onSettingsSaved(saved)
   })
 
+  // ---------- перенос на другой компьютер ----------
+  // Окна выбора файла открывает главный процесс: путь из окна программы не принимается.
+  const transferFilters = [{ name: 'Файл переноса Termion', extensions: [TRANSFER_EXT] }]
+  handle(IPC.transferExport, async (e, raw) => {
+    const req = ctx.transfer.checkExport(raw)
+    ctx.transfer.precheck(req)
+    const win = BrowserWindow.fromWebContents(e.sender)
+    const day = new Date().toLocaleDateString('ru-RU')
+    const options: Electron.SaveDialogOptions = {
+      title: 'Выгрузить данные Termion',
+      defaultPath: join(app.getPath('documents'), `Termion ${day}.${TRANSFER_EXT}`),
+      buttonLabel: 'Выгрузить',
+      filters: transferFilters,
+      properties: ['showOverwriteConfirmation', 'dontAddToRecent']
+    }
+    const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options)
+    if (res.canceled || !res.filePath) return null
+    const path = /\.termion$/i.test(res.filePath) ? res.filePath : `${res.filePath}.${TRANSFER_EXT}`
+    return ctx.transfer.exportTo(path, req)
+  })
+  handle(IPC.transferOpen, async (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender)
+    const options: Electron.OpenDialogOptions = {
+      title: 'Загрузить данные Termion из файла',
+      defaultPath: app.getPath('documents'),
+      buttonLabel: 'Открыть',
+      filters: [...transferFilters, { name: 'Все файлы', extensions: ['*'] }],
+      properties: ['openFile', 'dontAddToRecent']
+    }
+    const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    if (res.canceled || !res.filePaths[0]) return null
+    return ctx.transfer.open(res.filePaths[0])
+  })
+  handle(IPC.transferUnlock, (_e, token, password) => ctx.transfer.unlock(token, password))
+  handle(IPC.transferApply, async (_e, raw) => {
+    const { result, settings } = await ctx.transfer.apply(raw)
+    if (settings) ctx.onSettingsSaved(settings)
+    return result
+  })
+  on(IPC.transferDiscard, (_e, token) => ctx.transfer.discard(token))
+
   // ---------- системные окна и буфер обмена ----------
   handle(IPC.dialogPickKey, async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender)
@@ -249,7 +297,10 @@ export function registerIpc(ctx: IpcContext): void {
   on(IPC.sshResize, (e, connId, cols, rows) => ctx.manager.resize(e.sender.id, connId, cols, rows))
   on(IPC.sshAck, (e, connId, bytes) => ctx.manager.ack(e.sender.id, connId, bytes))
   on(IPC.sshDisconnect, (e, connId) => ctx.manager.disconnect(e.sender.id, connId))
-  handle(IPC.sshReset, (e) => ctx.manager.disposeOwner(e.sender.id))
+  handle(IPC.sshReset, (e) => {
+    ctx.web.disposeAll()
+    ctx.manager.disposeOwner(e.sender.id)
+  })
   handle(IPC.sshStats, (e, connId, mode) => {
     if (mode !== 'light' && mode !== 'full') throw new Error('Неизвестный режим.')
     return ctx.manager.stats(e.sender.id, connId, mode)
@@ -267,6 +318,54 @@ export function registerIpc(ctx: IpcContext): void {
   handle(IPC.proxyRemove, (_e, id) => ctx.proxies.remove(id))
   handle(IPC.proxyReveal, (_e, id) => ctx.proxies.reveal(id))
   handle(IPC.proxyCheck, (_e, draft, sessionId) => ctx.proxies.check(draft, sessionId))
+  handle(IPC.diagRun, (e, req) => {
+    const sender = e.sender
+    return ctx.diagnostics.run(sender, req, (r) => {
+      if (!sender.isDestroyed()) sender.send(IPC.evDiagProgress, r)
+    })
+  })
+  on(IPC.diagCancel, (_e, jobId) => ctx.diagnostics.cancel(jobId))
+  // Веб-панели: окно называет вкладку и подключение, путь через сервер строит главный процесс.
+  handle(IPC.webAttach, (e, tabId, connId) => ctx.web.attach(e.sender.id, tabId, connId))
+  on(IPC.webDetach, (_e, tabId) => ctx.web.detach(tabId))
+  handle(IPC.webScan, (e, sessionId, jobId) => {
+    const session = isValidId(sessionId) ? ctx.sessions.find(sessionId) : null
+    if (!session) throw new Error('Сессия не найдена — возможно, её удалили.')
+    return ctx.manager.withServer(e.sender, session.id, (client) => scanServer(client, { sshPort: session.port }), {
+      jobId: isValidId(jobId) ? jobId : undefined
+    })
+  })
+  on(IPC.webCancelScan, (_e, jobId) => ctx.manager.cancelJob(jobId))
+  handle(IPC.webProblem, (_e, tabId, url) => ctx.web.problem(tabId, url))
+  handle(IPC.webExternal, (_e, tabId, url) => ctx.web.external(tabId, url))
+  handle(IPC.webForget, (_e, sessionId) => ctx.web.forget(sessionId))
+  on(IPC.webAuthReply, (_e, id, credentials) => ctx.web.authReply(id, credentials))
+  // Службы и Docker: через подключение вкладки; окно называет только службу и действие.
+  const req = (raw: unknown): Record<string, unknown> => (typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {})
+  handle(IPC.servicesList, (e, connId, sudoPassword) => ctx.manager.services(e.sender.id, connId).list(sudoPassword))
+  handle(IPC.servicesAction, (e, raw) => {
+    const r = req(raw)
+    return ctx.manager.services(e.sender.id, r.connId).action(r.kind, r.name, r.action, r.sudoPassword)
+  })
+  handle(IPC.servicesLogs, (e, raw) => {
+    const r = req(raw)
+    return ctx.manager.services(e.sender.id, r.connId).logs(r.kind, r.name, r.lines, r.sudoPassword)
+  })
+  handle(IPC.servicesFollow, (e, raw) => {
+    const r = req(raw)
+    if (!isValidId(r.jobId)) throw new Error('Некорректная задача.')
+    const sender = e.sender
+    return ctx.manager.services(sender.id, r.connId).follow(r.jobId, r.kind, r.name, r.lines, (ev) => {
+      if (!sender.isDestroyed()) sender.send(IPC.evServicesLog, ev)
+    })
+  })
+  on(IPC.servicesStopFollow, (e, connId, jobId) => {
+    try {
+      ctx.manager.services(e.sender.id, connId).stopFollow(jobId)
+    } catch {
+      // подключения уже нет — и слежения тоже
+    }
+  })
   handle(IPC.proxyCreate, (e, req) => {
     const sender = e.sender
     return ctx.proxies.create(sender, req, (p) => {
@@ -274,6 +373,7 @@ export function registerIpc(ctx: IpcContext): void {
     })
   })
   handle(IPC.proxyUninstall, (e, id, sudoPassword) => ctx.proxies.uninstall(e.sender, id, sudoPassword))
+  handle(IPC.proxyChangeLogin, (e, req) => ctx.proxies.changeLogin(e.sender, req))
   on(IPC.proxyCancel, (_e, jobId) => ctx.proxies.cancel(jobId))
 
   // ---------- обзор серверов ----------

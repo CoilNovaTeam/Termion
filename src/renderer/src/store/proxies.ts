@@ -2,7 +2,8 @@
 // адреса для копирования. Создание и удаление на сервере выполняет главный процесс.
 
 import { findSession, updateNode, walk } from '@shared/tree'
-import type { ProxyItem, ProxySaveRequest, SessionNode, SessionRoute, TreeNode } from '@shared/types'
+import type { ProxyItem, ProxySaveRequest, SessionFallback, SessionNode, SessionRoute, TreeNode } from '@shared/types'
+import { sameRoute } from '@shared/validate'
 import { api } from '../api'
 import { getState, setState } from './app'
 import { setTree } from './actions'
@@ -56,25 +57,74 @@ export async function setRoutes(sessionIds: readonly string[], via: SessionRoute
       const updated: SessionNode = { ...n }
       if (via && !(via.type === 'jump' && via.sessionId === n.id)) updated.via = via
       else delete updated.via
+      // Запасной путь, совпавший с новым основным, больше не нужен.
+      if (sameRoute(updated.fallback, updated.via)) delete updated.fallback
       return updated
     })
   }
   if (next !== getState().tree) await setTree(next)
 }
 
+/** Запасной путь сессии (null — убрать). Совпадающий с основным или через саму себя не ставится. */
+export async function setFallback(sessionId: string, fallback: SessionFallback | null): Promise<void> {
+  const next = updateNode(getState().tree, sessionId, (n) => {
+    if (n.type !== 'session') return n
+    const updated: SessionNode = { ...n }
+    const self = fallback?.type === 'jump' && fallback.sessionId === n.id
+    if (!fallback || self || sameRoute(fallback, n.via)) delete updated.fallback
+    else updated.fallback = fallback
+    return updated
+  })
+  if (next !== getState().tree) await setTree(next)
+}
+
+/** Сделать запасной путь основным, а прежний основной — запасным. */
+export async function swapRoutes(sessionId: string): Promise<void> {
+  const next = updateNode(getState().tree, sessionId, (n) => {
+    if (n.type !== 'session' || !n.fallback) return n
+    const updated: SessionNode = { ...n }
+    const oldVia: SessionFallback = n.via ?? { type: 'direct' }
+    if (n.fallback.type === 'direct') delete updated.via
+    else updated.via = n.fallback
+    updated.fallback = oldVia
+    return updated
+  })
+  if (next !== getState().tree) await setTree(next)
+}
+
 /** Убрать прокси из списка; сессии, которые шли через него, будут подключаться напрямую. */
 export async function removeProxy(id: string): Promise<void> {
-  const users = proxyUsers(getState().tree, id).map((s) => s.id)
   await api.proxies.remove(id)
-  setState((s) => ({ proxies: s.proxies.filter((p) => p.id !== id) }))
-  if (users.length) await setRoutes(users, null)
+  await forgetProxy(id)
 }
 
 /** Прокси уже удалён с сервера и из списка в главном процессе — убрать его и в окне. */
 export async function forgetProxy(id: string): Promise<void> {
-  const users = proxyUsers(getState().tree, id).map((s) => s.id)
   setState((s) => ({ proxies: s.proxies.filter((p) => p.id !== id) }))
-  if (users.length) await setRoutes(users, null)
+  const next = detachRoutes(getState().tree, (r) => r.type === 'proxy' && r.proxyId === id)
+  if (next !== getState().tree) await setTree(next)
+}
+
+/**
+ * Убрать из сессий маршруты, которые ведут через удалённое (прокси или сервер): основной путь
+ * становится «напрямую», запасной просто пропадает (и если совпал с новым основным — тоже).
+ */
+export function detachRoutes(tree: TreeNode[], dead: (route: SessionRoute) => boolean): TreeNode[] {
+  let next = tree
+  walk(tree, (n) => {
+    if (n.type !== 'session') return
+    const viaDead = !!n.via && dead(n.via)
+    const fallbackDead = !!n.fallback && n.fallback.type !== 'direct' && dead(n.fallback)
+    if (!viaDead && !fallbackDead) return
+    next = updateNode(next, n.id, (m) => {
+      if (m.type !== 'session') return m
+      const updated: SessionNode = { ...m }
+      if (viaDead) delete updated.via
+      if (fallbackDead || sameRoute(updated.fallback, updated.via)) delete updated.fallback
+      return updated
+    })
+  })
+  return next
 }
 
 const hostPart = (host: string) => (host.includes(':') ? `[${host}]` : host)
@@ -86,6 +136,11 @@ export function proxyUrl(p: Pick<ProxyItem, 'host' | 'port' | 'username'>, schem
 }
 
 export const proxyAddress = (p: Pick<ProxyItem, 'host' | 'port'>) => `${hostPart(p.host)}:${p.port}`
+
+/** Ссылка целиком, но со скрытым паролем — чтобы показать, что именно будет скопировано. */
+export function proxyUrlMasked(p: Pick<ProxyItem, 'host' | 'port' | 'username'>, scheme: 'socks5' | 'http'): string {
+  return p.username ? `${scheme}://${encodeURIComponent(p.username)}:••••••@${proxyAddress(p)}` : proxyUrl(p, scheme)
+}
 
 /** Прокси Termion понимает оба вида; у своего — только тот, что указан. */
 export const proxySchemes = (p: ProxyItem): Array<'socks5' | 'http'> => (p.managed ? ['socks5', 'http'] : [p.kind])
@@ -100,6 +155,14 @@ export function routeLabel(session: SessionNode, tree: readonly TreeNode[], prox
   }
   const hop = findSession(tree, via.sessionId)
   return hop ? `через сервер «${hop.name}»` : 'через удалённый сервер'
+}
+
+/** Подпись запасного пути: «запасной путь — напрямую», «запасной путь через сервер «X»» или null. */
+export function fallbackLabel(session: SessionNode, tree: readonly TreeNode[], proxies: readonly ProxyItem[]): string | null {
+  const fallback = session.fallback
+  if (!fallback) return null
+  if (fallback.type === 'direct') return 'запасной путь — напрямую'
+  return `запасной путь ${routeLabel({ ...session, via: fallback }, tree, proxies)}`
 }
 
 // ---------- генераторы для нового прокси ----------

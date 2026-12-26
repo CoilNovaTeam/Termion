@@ -44,8 +44,45 @@ const api: TermionApi = {
     check: (draft, sessionId) => ipcRenderer.invoke(IPC.proxyCheck, draft, sessionId ?? null),
     create: (req) => ipcRenderer.invoke(IPC.proxyCreate, req),
     uninstall: (id, sudoPassword) => ipcRenderer.invoke(IPC.proxyUninstall, id, sudoPassword ?? null),
+    changeLogin: (req) => ipcRenderer.invoke(IPC.proxyChangeLogin, req),
     cancel: (jobId) => ipcRenderer.send(IPC.proxyCancel, jobId),
     onProgress: (cb) => subscribe(IPC.evProxyProgress, cb)
+  },
+  services: {
+    list: (connId, sudoPassword) => ipcRenderer.invoke(IPC.servicesList, connId, sudoPassword ?? null),
+    action: (req) => ipcRenderer.invoke(IPC.servicesAction, req),
+    logs: (req) => ipcRenderer.invoke(IPC.servicesLogs, req),
+    follow: (req) => ipcRenderer.invoke(IPC.servicesFollow, req),
+    stopFollow: (connId, jobId) => ipcRenderer.send(IPC.servicesStopFollow, connId, jobId),
+    onLog: (cb) => subscribe(IPC.evServicesLog, cb)
+  },
+  web: {
+    attach: (tabId, connId) => ipcRenderer.invoke(IPC.webAttach, tabId, connId),
+    detach: (tabId) => ipcRenderer.send(IPC.webDetach, tabId),
+    scan: (sessionId, jobId) => ipcRenderer.invoke(IPC.webScan, sessionId, jobId),
+    cancelScan: (jobId) => ipcRenderer.send(IPC.webCancelScan, jobId),
+    problem: (tabId, url) => ipcRenderer.invoke(IPC.webProblem, tabId, url),
+    external: (tabId, url) => ipcRenderer.invoke(IPC.webExternal, tabId, url),
+    forget: (sessionId) => ipcRenderer.invoke(IPC.webForget, sessionId),
+    authReply: (id, credentials) => ipcRenderer.send(IPC.webAuthReply, id, credentials),
+    onAuth: (cb) => subscribe(IPC.evWebAuth, cb),
+    onAuthCancel: (cb) => subscribe(IPC.evWebAuthCancel, cb),
+    onKey: (cb) => subscribe(IPC.evWebKey, cb),
+    onWindow: (cb) => subscribe(IPC.evWebWindow, cb),
+    onDownload: (cb) => subscribe(IPC.evWebDownload, cb),
+    onZoom: (cb) => subscribe(IPC.evWebZoom, cb)
+  },
+  transfer: {
+    export: (req) => ipcRenderer.invoke(IPC.transferExport, req),
+    open: () => ipcRenderer.invoke(IPC.transferOpen),
+    unlock: (token, password) => ipcRenderer.invoke(IPC.transferUnlock, token, password),
+    apply: (req) => ipcRenderer.invoke(IPC.transferApply, req),
+    discard: (token) => ipcRenderer.send(IPC.transferDiscard, token)
+  },
+  diag: {
+    run: (req) => ipcRenderer.invoke(IPC.diagRun, req),
+    cancel: (jobId) => ipcRenderer.send(IPC.diagCancel, jobId),
+    onProgress: (cb) => subscribe(IPC.evDiagProgress, cb)
   },
   monitor: {
     watch: (ids, visible) => ipcRenderer.send(IPC.monitorWatch, ids, visible),

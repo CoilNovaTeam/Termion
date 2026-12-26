@@ -53,7 +53,7 @@ export function shortcutSections(o: ShortcutOptions): ShortcutSection[] {
         { keys: ['Ctrl+Shift+Tab', 'Ctrl+PageUp'], what: 'Предыдущая вкладка' },
         { keys: ['Ctrl+Shift+W'], what: 'Закрыть вкладку' },
         { keys: ['Ctrl+Shift+D'], what: 'Дублировать вкладку' },
-        { keys: ['Ctrl+Shift+R'], what: 'Переподключиться', note: 'в редакторе — перечитать файл с сервера' }
+        { keys: ['Ctrl+Shift+R'], what: 'Переподключиться', note: 'в редакторе — перечитать файл с сервера, в службах — обновить список, в веб-панели — обновить страницу' }
       ]
     },
     {
@@ -89,6 +89,19 @@ export function shortcutSections(o: ShortcutOptions): ShortcutSection[] {
         { keys: ['Alt+↑', 'Alt+↓'], what: 'Передвинуть строку' },
         { keys: ['Ctrl+Shift+K'], what: 'Удалить строку' },
         { keys: ['Alt+Z'], what: 'Перенос длинных строк' }
+      ]
+    },
+    {
+      id: 'web',
+      title: 'Веб-панель',
+      rows: [
+        { keys: ['F5', 'Ctrl+R'], what: 'Обновить страницу' },
+        { keys: ['Ctrl+F5', 'Ctrl+Shift+R'], what: 'Обновить, не беря из кэша' },
+        { keys: ['Alt+←', 'Alt+→'], what: 'Назад / вперёд' },
+        { keys: ['Ctrl+L', 'F6'], what: 'Перейти к строке адреса' },
+        { keys: ['Ctrl+Shift+F'], what: 'Найти на странице' },
+        { keys: ['Ctrl+=', 'Ctrl+−', 'Ctrl+0'], what: 'Крупнее / мельче / обычный размер' },
+        { keys: ['Ctrl+колесо'], what: 'Масштаб страницы' }
       ]
     },
     {

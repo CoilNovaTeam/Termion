@@ -48,6 +48,12 @@ export class ProxiesStore {
     await this.save([...rest, proxy])
   }
 
+  /** Добавить несколько новых записей одной записью файла (загрузка из файла переноса). */
+  async putMany(list: readonly ProxyDef[]): Promise<void> {
+    const ids = new Set(list.map((p) => p.id))
+    await this.save([...this.data.proxies.filter((p) => !ids.has(p.id)), ...list])
+  }
+
   async remove(id: string): Promise<void> {
     await this.save(this.data.proxies.filter((p) => p.id !== id))
   }

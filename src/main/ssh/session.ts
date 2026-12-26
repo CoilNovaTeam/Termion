@@ -26,7 +26,7 @@ import {
   type Prompt
 } from 'ssh2'
 import type { ConnInfo, ConnState, NoticeLevel, PromptPayload, PromptResponse, SessionNode } from '@shared/types'
-import { ConnectError, describeError } from './errors'
+import { ConnectError, describeError, isNetworkFailure } from './errors'
 import { describeHostKey, keyTypeLabel, preferredHostKeyOrder, type HostKeyInfo } from './hostkey'
 import { defaultKeyPaths, describeKeyProblem, displayPath, expandHome, parsePrivateKey } from './keys'
 import type { OpenSshVerdict } from './opensshKnownHosts'
@@ -87,6 +87,9 @@ export const FLOW_HIGH_WATER = 1024 * 1024
 export const FLOW_LOW_WATER = 256 * 1024
 const MAX_MESSAGE = 256 * 1024
 const MAX_PASSWORD_PROMPTS = 3
+/** Сколько ждать основной путь, когда есть запасной: соединение и ответ SSH до ключа сервера, мс. */
+const QUICK_CONNECT = 8_000
+const QUICK_HANDSHAKE = 12_000
 const MAX_PASSPHRASE_PROMPTS = 3
 
 type AuthStep =
@@ -146,6 +149,12 @@ export class SshSession {
   private failure: ConnectError | null = null
   private hostKey: HostKeyInfo | null = null
 
+  // запасной путь
+  /** 0 — основной путь, 1 — запасной (session.fallback). */
+  private attempt = 0
+  /** Номер попытки: события брошенной попытки (сокет, клиент ssh2) больше ни на что не влияют. */
+  private gen = 0
+
   constructor(
     readonly connId: string,
     private readonly session: SessionNode,
@@ -172,13 +181,30 @@ export class SshSession {
     return this.ready && !this.finished && !this.disposed ? this.client : null
   }
 
+  /** Сессия для текущей попытки: на запасной попытке у неё запасной путь вместо основного. */
+  private get target(): SessionNode {
+    const fallback = this.session.fallback
+    if (this.attempt === 0 || !fallback) return this.session
+    const copy: SessionNode = { ...this.session }
+    delete copy.fallback
+    if (fallback.type === 'direct') delete copy.via
+    else copy.via = fallback
+    return copy
+  }
+
   start(): void {
     const { host, port, username } = this.session
+    const gen = this.gen
     this.setState('connecting')
-    this.notice('info', `Подключение к ${formatTarget(host, port)} как ${username}…`)
+    if (this.attempt === 0) this.notice('info', `Подключение к ${formatTarget(host, port)} как ${username}…`)
     const route = this.deps.route
-    if (this.session.via && route) {
-      void this.startRouted(route)
+    const target = this.target
+    if (target.via) {
+      if (!route) {
+        this.fail(new ConnectError('Подключение через прокси или другой сервер здесь недоступно.', 'route'))
+        return
+      }
+      void this.startRouted(route, target, gen)
       return
     }
     this.armWatchdog('connect')
@@ -186,14 +212,14 @@ export class SshSession {
     this.sock = sock
     sock.setNoDelay(true)
     sock.once('connect', () => {
-      if (this.disposed || this.finished) return
+      if (gen !== this.gen || this.disposed || this.finished) return
       sock.setKeepAlive(true, 30_000)
       this.armWatchdog('handshake')
       this.startSsh(sock)
     })
     sock.once('error', (err) => {
       // После передачи сокета в ssh2 ошибки приходят через клиент.
-      if (!this.client) this.fail(err)
+      if (gen === this.gen && !this.client) this.fail(err)
     })
   }
 
@@ -201,32 +227,32 @@ export class SshSession {
    * Подключение по маршруту. У маршрута свои сроки (прокси, вход на промежуточный сервер
    * с вопросами пользователю), поэтому свой сторожевой таймер включается уже на рукопожатии.
    */
-  private async startRouted(route: RouteOpener): Promise<void> {
+  private async startRouted(route: RouteOpener, target: SessionNode, gen: number): Promise<void> {
     const abort = new AbortController()
     this.routeAbort = abort
     try {
-      const handle = await route(this.session, {
+      const handle = await route(target, {
         chain: this.chain,
         prompt: (payload) => this.ask(payload),
         notice: (level, text) => this.notice(level, text),
         signal: abort.signal,
         deps: this.deps
       })
-      if (this.disposed || this.finished) {
+      if (gen !== this.gen || this.disposed || this.finished) {
         handle.close()
         return
       }
       this.routeHandle = handle
       this.sock = handle.sock
       handle.sock.once('error', (err: Error) => {
-        if (!this.client) this.fail(err)
+        if (gen === this.gen && !this.client) this.fail(err)
       })
       this.armWatchdog('handshake')
       this.startSsh(handle.sock)
     } catch (err) {
-      this.fail(err)
+      if (gen === this.gen) this.fail(err)
     } finally {
-      this.routeAbort = null
+      if (this.routeAbort === abort) this.routeAbort = null
     }
   }
 
@@ -305,13 +331,14 @@ export class SshSession {
     }
     if (order) config.algorithms = { serverHostKey: order as NonNullable<ConnectConfig['algorithms']>['serverHostKey'] }
 
+    const gen = this.gen
     client.on('banner', (message: string) => {
       const text = message.replace(/\r?\n$/, '')
       if (text) this.emitData(Buffer.from(text.replace(/\r?\n/g, '\r\n') + '\r\n', 'utf8'))
     })
-    client.on('ready', () => this.onReady())
-    client.on('error', (err) => this.fail(err))
-    client.on('close', () => this.onClose())
+    client.on('ready', () => gen === this.gen && this.onReady())
+    client.on('error', (err) => gen === this.gen && this.fail(err))
+    client.on('close', () => gen === this.gen && this.onClose())
     try {
       client.connect(config)
     } catch (err) {
@@ -574,7 +601,9 @@ export class SshSession {
     this.deps.events.info({
       hostKeyType: this.hostKey?.label ?? '',
       fingerprint: this.hostKey?.fingerprint ?? '',
-      authMethod: describeStep(step, this.deps.homeDir)
+      authMethod: describeStep(step, this.deps.homeDir),
+      route: this.target.via ?? null,
+      fallback: this.attempt === 1
     })
     this.notice('success', `Вход выполнен: ${describeStep(step, this.deps.homeDir)}`)
     const client = this.client
@@ -654,7 +683,7 @@ export class SshSession {
     this.flush()
     if (this.disposed || this.finished) return
     if (!this.ready) {
-      this.fail(this.failure ?? new Error('Соединение закрыто сервером до входа.'))
+      this.fail(this.failure ?? new ConnectError('Соединение закрыто сервером до входа.', 'closed-early'))
       return
     }
     this.finished = true
@@ -664,6 +693,10 @@ export class SshSession {
 
   private fail(err: unknown): void {
     if (this.disposed || this.finished) return
+    if (this.canFallBack(err)) {
+      this.fallBack(err)
+      return
+    }
     this.finished = true
     this.clearWatchdog()
     this.flush()
@@ -690,6 +723,47 @@ export class SshSession {
     }
   }
 
+  // ---------- запасной путь ----------
+
+  /**
+   * Пробовать запасной путь, только если основной подвёл из-за сети и до сервера так и не дошли:
+   * ключ сервера ещё не получен. Ошибки входа, отказ от ключа или отмена — не повод идти другим путём.
+   */
+  private canFallBack(err: unknown): boolean {
+    const fallback = this.session.fallback
+    if (this.attempt !== 0 || !fallback || this.ready || this.hostKey) return false
+    if (fallback.type !== 'direct' && !this.deps.route) return false
+    return isNetworkFailure(err)
+  }
+
+  private fallBack(err: unknown): void {
+    const { host, port } = this.session
+    const direct = this.session.fallback?.type === 'direct'
+    this.notice('warn', `${describeError(err, host, port)} Пробую запасной путь${direct ? ' — напрямую' : ''}…`)
+    // Бросить текущую попытку целиком: её события дальше никого не касаются.
+    this.gen++
+    this.clearWatchdog()
+    this.routeAbort?.abort()
+    this.routeAbort = null
+    const client = this.client
+    this.client = null
+    if (client) {
+      client.removeAllListeners()
+      client.on('error', () => undefined)
+      try {
+        client.destroy()
+      } catch {
+        // уже закрыт
+      }
+    }
+    this.sock?.destroy()
+    this.sock = null
+    this.closeRoute()
+    this.failure = null
+    this.attempt = 1
+    this.start()
+  }
+
   // ---------- вопросы пользователю и таймеры ----------
 
   private async ask(payload: PromptPayload): Promise<PromptResponse> {
@@ -711,7 +785,9 @@ export class SshSession {
     if (this.watchdog) clearTimeout(this.watchdog)
     const phase = this.watchdogPhase
     if (!phase) return
-    const ms = phase === 'connect' ? this.t.connect : this.t.handshake
+    // Пока есть запасной путь, основной ждём недолго: до ключа сервера — не дольше QUICK_* .
+    const quick = this.attempt === 0 && !!this.session.fallback && !this.hostKey
+    const ms = phase === 'connect' ? (quick ? Math.min(this.t.connect, QUICK_CONNECT) : this.t.connect) : quick ? Math.min(this.t.handshake, QUICK_HANDSHAKE) : this.t.handshake
     this.watchdog = setTimeout(() => {
       this.watchdog = null
       const seconds = Math.round(ms / 1000)

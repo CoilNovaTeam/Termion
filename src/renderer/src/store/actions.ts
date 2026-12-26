@@ -1,13 +1,13 @@
 // Действия интерфейса: дерево сессий, вкладки, подключения, настройки, окна и уведомления.
 // Файлы на сервере — в files.ts, редактор — в editors.ts.
 
-import type { AuthMethod, LocalShell, PromptResponse, ServerMark, SessionNode, SessionRoute, Settings, TreeNode } from '@shared/types'
+import type { AuthMethod, LocalShell, PromptResponse, ServerMark, SessionFallback, SessionNode, SessionRoute, Settings, TreeNode } from '@shared/types'
 import { countSessions, findSession, insertNode, locate, moveNode, newId, removeNode, sessionIds, setAllExpanded, updateNode, walk } from '@shared/tree'
 import type { CloseInfo } from '@shared/api'
 import { api, errorText } from '../api'
 import * as editors from '../editor/registry'
 import * as terminals from '../terminal/registry'
-import { getState, isEditor, isLocal, isTerminal, setState, type DialogState, type MenuEntry, type Tab, type TerminalTab, type Toast } from './app'
+import { getState, isEditor, isLocal, isTerminal, isWeb, ownerOf, setState, type DialogState, type MenuEntry, type Tab, type TerminalTab, type Toast } from './app'
 import { onEditorCursor, onEditorDirty, saveEditor } from './editors'
 import { dropFilesView, onCwd, onTerminalConnected, onTransfer } from './files'
 import { dashboardShown, refreshUsage, showDashboard, startDashboard } from './dashboard'
@@ -18,7 +18,8 @@ import { confirmPaste } from './safety'
 import { broadcastTargets, watchSplit } from './split'
 import { startTunnels } from './tunnels'
 import { forgetServer, startMonitor } from './monitor'
-import { loadProxies } from './proxies'
+import { detachRoutes, loadProxies } from './proxies'
+import { duplicateWeb, focusWeb, startWeb } from './web'
 
 // ---------- уведомления, меню, окна ----------
 
@@ -125,6 +126,23 @@ export function persistTree(): Promise<void> {
   return saving
 }
 
+/** Записать всё, что ещё ждёт записи (перед загрузкой из файла переноса). */
+export async function flushSaves(): Promise<void> {
+  if (settingsTimer) await saveSettings()
+  await persistTree()
+}
+
+/** Данные изменились в главном процессе (загрузка из файла переноса) — перечитать их. */
+export async function reloadData(): Promise<void> {
+  const [settings, tree, macros] = await Promise.all([api.settings.load(), api.sessions.load(), api.macros.load()])
+  savedTree = tree
+  setState({ settings, tree, macros })
+  applyAppearance(settings, !!getState().info?.glassSupported)
+  terminals.applySettings(settings)
+  editors.applySettings(settings)
+  await loadProxies()
+}
+
 /** now — сохранить сразу (структурные изменения), later — через полсекунды (раскрытие папок). */
 export async function setTree(next: TreeNode[], mode: 'now' | 'later' = 'now'): Promise<void> {
   const previous = getState().tree
@@ -163,6 +181,8 @@ export interface SessionInput {
   mark?: ServerMark | 'none'
   /** Маршрут: через прокси или через другой сервер; не задан — напрямую. */
   via?: SessionRoute
+  /** Запасной путь, если основной не сработает из-за сети; не задан — нет. */
+  fallback?: SessionFallback
 }
 
 export type PasswordChange = { kind: 'keep' } | { kind: 'set'; value: string } | { kind: 'clear' }
@@ -185,13 +205,18 @@ export async function saveSession(
       if (!input.onConnect) delete updated.onConnect
       if (!input.mark) delete updated.mark
       if (!input.via) delete updated.via
+      if (!input.fallback) delete updated.fallback
       return updated
     })
     if ((found.parent?.id ?? null) !== parentId) next = moveNode(next, editId, parentId)
   } else {
     id = newId()
-    const { onConnect, mark, via, ...fields } = input
-    next = insertNode(tree, { type: 'session', id, ...fields, ...(onConnect ? { onConnect } : {}), ...(mark ? { mark } : {}), ...(via ? { via } : {}) }, parentId)
+    const { onConnect, mark, via, fallback, ...fields } = input
+    next = insertNode(
+      tree,
+      { type: 'session', id, ...fields, ...(onConnect ? { onConnect } : {}), ...(mark ? { mark } : {}), ...(via ? { via } : {}), ...(fallback ? { fallback } : {}) },
+      parentId
+    )
   }
   if (parentId) next = updateNode(next, parentId, (n) => (n.type === 'folder' ? { ...n, expanded: true } : n))
   const oldName = editId ? findSession(tree, editId)?.name : undefined
@@ -262,14 +287,8 @@ export function askDelete(id: string): void {
     confirmLabel: 'Удалить',
     danger: true,
     onConfirm: async () => {
-      let next = removeNode(getState().tree, id)
-      for (const o of orphans) {
-        next = updateNode(next, o.id, (n) => {
-          if (n.type !== 'session') return n
-          const { via: _drop, ...rest } = n
-          return rest
-        })
-      }
+      // Основной путь через удалённые серверы — напрямую, запасной через них — убрать.
+      const next = detachRoutes(removeNode(getState().tree, id), (r) => r.type === 'jump' && removed.has(r.sessionId))
       await setTree(next)
       if (getState().selectedId === id) setState({ selectedId: found.parent?.id ?? null })
       toast(node.type === 'session' ? 'Сессия удалена' : 'Папка удалена', 'success')
@@ -509,7 +528,7 @@ export function sendToTerminal(tabId: string, text: string): boolean {
 export function closeTabs(ids: string[]): void {
   const tabs = getState().tabs
   const closing = new Set(ids)
-  for (const t of tabs) if (isEditor(t) && closing.has(t.ownerId)) closing.add(t.id)
+  for (const t of tabs) if (closing.has(ownerOf(t) ?? '')) closing.add(t.id)
   const dirtyIds = tabs.filter((t) => isEditor(t) && t.dirty && closing.has(t.id)).map((t) => t.id)
   if (dirtyIds.length) {
     openDialog({ type: 'unsaved', dirtyIds, closeIds: [...closing] })
@@ -526,7 +545,7 @@ export function closeTab(tabId: string): void {
 export function closeTabsNow(ids: string[]): void {
   const { tabs, activeTabId } = getState()
   const closing = new Set(ids)
-  for (const t of tabs) if (isEditor(t) && closing.has(t.ownerId)) closing.add(t.id)
+  for (const t of tabs) if (closing.has(ownerOf(t) ?? '')) closing.add(t.id)
   for (const t of tabs) {
     if (!closing.has(t.id)) continue
     if (isTerminal(t)) {
@@ -537,7 +556,7 @@ export function closeTabsNow(ids: string[]): void {
       }
       terminals.dispose(t.id)
       dropFilesView(t.id)
-    } else {
+    } else if (isEditor(t)) {
       editors.dispose(t.id)
     }
   }
@@ -558,7 +577,8 @@ export function closeTabsNow(ids: string[]): void {
 export function closeOtherTabs(tabId: string): void {
   const tab = tabById(tabId)
   const keep = new Set([tabId])
-  if (isEditor(tab)) keep.add(tab.ownerId) // файл без своего подключения не сохранить
+  const owner = ownerOf(tab)
+  if (owner) keep.add(owner) // файл без своего подключения не сохранить, службы без него не видны
   closeTabs(getState().tabs.filter((t) => !keep.has(t.id)).map((t) => t.id))
 }
 
@@ -573,6 +593,7 @@ export function activateTab(tabId: string): void {
   setState({ activeTabId: tabId, ...(sessionId ? { selectedId: sessionId } : {}) })
   clearBadge(tabId)
   if (isTerminal(tab)) terminals.activate(tabId)
+  else if (isWeb(tab)) focusWeb(tabId)
   else editors.focus(tabId)
 }
 
@@ -588,6 +609,7 @@ export function cycleTab(direction: 1 | -1): void {
 }
 
 export function duplicateTab(tabId: string): void {
+  if (isWeb(tabById(tabId))) return duplicateWeb(tabId)
   const tab = terminalTab(tabId)
   if (!tab) return
   if (tab.local) openLocal(tab.local.id)
@@ -695,7 +717,8 @@ export async function init(): Promise<void> {
   })
   api.ssh.onInfo(({ connId, info }) => {
     const tab = tabByConn(connId)
-    if (tab) patchTab<TerminalTab>(tab.id, { info })
+    // Маршрут в строке состояния — тот, которым подключились на самом деле (мог сработать запасной).
+    if (tab) patchTab<TerminalTab>(tab.id, { info, via: info.route })
   })
   api.ssh.onPrompt((prompt) => setState((s) => ({ prompts: [...s.prompts, prompt] })))
   api.ssh.onPromptCancel((promptId) => setState((s) => ({ prompts: s.prompts.filter((p) => p.promptId !== promptId) })))
@@ -704,6 +727,7 @@ export async function init(): Promise<void> {
   startMonitor()
   startNotifications()
   startTunnels()
+  startWeb()
   watchSplit()
 
   // Окно могли перезагрузить — старые подключения этого окна больше не нужны.

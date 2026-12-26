@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import { dismissToast } from '../store/actions'
 import { useApp } from '../store/app'
 import { Icon } from './Icon'
@@ -5,7 +6,8 @@ import { Icon } from './Icon'
 export function Toasts() {
   const toasts = useApp((s) => s.toasts)
   if (!toasts.length) return null
-  return (
+  // Прямо в body, поверх окон: сообщение «Скопировано» из окна должно быть видно.
+  return createPortal(
     <div className="toasts" role="status" aria-live="polite">
       {toasts.map((t) => (
         <div key={t.id} className={`toast ${t.kind}`} onClick={() => dismissToast(t.id)}>
@@ -25,6 +27,7 @@ export function Toasts() {
           )}
         </div>
       ))}
-    </div>
+    </div>,
+    document.body
   )
 }

@@ -161,6 +161,8 @@ export function createMainWindow(opts: CreateWindowOptions): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       webSecurity: true,
+      // Веб-панели серверов (<webview>): что и куда можно вставить, решает src/main/web/panels.ts.
+      webviewTag: true,
       spellcheck: false,
       devTools: opts.devTools
     }

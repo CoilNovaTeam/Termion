@@ -20,7 +20,7 @@ import type { RemoteEntry, TransferJob } from '@shared/types'
 import { api } from '../api'
 import { fileTone } from '../editor/languages'
 import { formatDate, formatSize, modeString, plural } from '../format'
-import { copyText, reconnect, showMenu } from '../store/actions'
+import { copyText, openDialog, reconnect, showMenu } from '../store/actions'
 import { filesTabId, isEditor, isLocal, useApp, type FilesView, type MenuEntry, type TerminalTab } from '../store/app'
 import { openFile } from '../store/editors'
 import * as files from '../store/files'
@@ -820,11 +820,17 @@ export function FilesPanel() {
   else if (!tab) body = <Placeholder icon="folder" text="Подключитесь к сессии — здесь появятся файлы сервера" />
   else if (tab.state === 'closed' || tab.state === 'failed')
     body = (
-      <Placeholder icon="plug" text="Соединение закрыто">
+      <Placeholder icon="plug" text={tab.state === 'failed' ? 'Не удалось подключиться' : 'Соединение закрыто'}>
         <button className="btn sm primary" onClick={() => reconnect(tab.id)}>
           <Icon name="refresh" />
           Переподключиться
         </button>
+        {tab.state === 'failed' && (
+          <button className="btn sm" onClick={() => openDialog({ type: 'diagnose', sessionId: tab.sessionId })}>
+            <Icon name="pulse" />
+            Диагностика
+          </button>
+        )}
       </Placeholder>
     )
   else if (!live || !v) body = <Placeholder icon="refresh" text="Подключение…" />

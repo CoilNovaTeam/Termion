@@ -3,9 +3,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { DiskUsage, ServerStats } from '@shared/types'
 import { dockerStatus, formatDecimal, formatPair, formatRate, formatSize, formatUptime, plural } from '../format'
-import { copyText } from '../store/actions'
+import { copyText, openDialog } from '../store/actions'
 import { useApp } from '../store/app'
 import { activeServerTab, closeServerPanel, FULL_MS, refreshServer, toggleServerPanel } from '../store/monitor'
+import { openServices } from '../store/services'
 import { Icon } from './Icon'
 
 const tone = (pct: number) => (pct >= 90 ? 'err' : pct >= 75 ? 'warn' : '')
@@ -325,6 +326,28 @@ export function ServerPanel() {
           <b>{tab.title}</b>
           <span>{stats?.info.os ?? `${tab.username}@${tab.host}`}</span>
         </div>
+        <button
+          className="icon-btn"
+          title="Службы и Docker: запуск, остановка, журнал"
+          aria-label="Службы и Docker"
+          onClick={() => {
+            closeServerPanel()
+            openServices(tab.id)
+          }}
+        >
+          <Icon name="stack" />
+        </button>
+        <button
+          className="icon-btn"
+          title="Веб-панель: страница, которая открыта только на сервере"
+          aria-label="Веб-панель"
+          onClick={() => {
+            closeServerPanel()
+            openDialog({ type: 'web', sessionId: tab.sessionId })
+          }}
+        >
+          <Icon name="browser" />
+        </button>
         <button className="icon-btn" title="Обновить сейчас" onClick={refreshServer}>
           <Icon name="refresh" />
         </button>

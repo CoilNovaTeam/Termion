@@ -6,24 +6,28 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import icon from '../../resources/icon.png?asset'
 import { IPC } from '@shared/ipc'
+import { walk } from '@shared/tree'
 import type { AppInfo, Settings } from '@shared/types'
 import { registerIpc } from './ipc'
 import { initLog, log } from './log'
 import { MonitorHistory } from './monitor/history'
 import { MonitorHub } from './monitor/hub'
 import { ProxyService } from './proxy/service'
+import { Diagnostics } from './ssh/diagnose'
 import { DRAG_SCHEME, DragOutService } from './ssh/dragOut'
 import { ConnectionManager } from './ssh/manager'
 import { createRouter } from './ssh/route'
 import { checkOpenSshKnownHosts } from './ssh/opensshKnownHosts'
 import type { LoadResult } from './store/jsonFile'
 import { KnownHostsStore } from './store/knownHosts'
+import { TransferService } from './store/transfer'
 import { SecretsStore, type Cipher } from './store/secrets'
 import { MacrosStore } from './store/macros'
 import { ProxiesStore } from './store/proxies'
 import { SessionsStore } from './store/sessions'
 import { SettingsStore } from './store/settings'
 import { UsageStore } from './store/usage'
+import { removeStalePartitions, WebPanels } from './web/panels'
 import { WindowStateKeeper, applyWindowTheme, createMainWindow, glassSupported } from './window'
 
 const isDev = !app.isPackaged
@@ -38,6 +42,7 @@ app.setPath('sessionData', join(app.getPath('userData'), 'Chromium'))
 protocol.registerSchemesAsPrivileged([{ scheme: DRAG_SCHEME, privileges: { standard: true, secure: true, stream: true } }])
 
 let mainWindow: BrowserWindow | null = null
+let webPanels: WebPanels | null = null
 let closing = false
 let closeAck: (() => void) | null = null
 let closeDecision: ((proceed: boolean) => void) | null = null
@@ -53,13 +58,25 @@ function findAgent(): string | null {
   return process.env.SSH_AUTH_SOCK || null
 }
 
-/** Запрещает окну уходить на сторонние страницы, открывать окна и запрашивать разрешения. */
-function harden(): void {
+/**
+ * Запрещает окну уходить на сторонние страницы, открывать окна и запрашивать разрешения.
+ * Встроить страницу можно только веб-панели сервера — по правилам src/main/web/panels.ts.
+ */
+function harden(panels: () => WebPanels | null): void {
   app.on('web-contents-created', (_e, contents) => {
+    if (contents.getType() === 'webview') {
+      const p = panels()
+      if (p) p.guard(contents)
+      else contents.close()
+      return
+    }
     contents.on('will-navigate', (event, url) => {
       if (url !== contents.getURL()) event.preventDefault()
     })
-    contents.on('will-attach-webview', (event) => event.preventDefault())
+    contents.on('will-attach-webview', (event, prefs, params) => {
+      const p = panels()
+      if (!p || !p.allowAttach(prefs, params)) event.preventDefault()
+    })
     contents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
       return { action: 'deny' }
@@ -126,7 +143,7 @@ async function bootstrap(): Promise<void> {
   initLog(join(dataDir, 'logs'))
   log.info(`Termion ${app.getVersion()} (Electron ${process.versions.electron}) — запуск, данные: ${dataDir}`)
   Menu.setApplicationMenu(null)
-  harden()
+  harden(() => webPanels)
 
   const notices: string[] = []
   const sessions = new SessionsStore(dataDir)
@@ -151,6 +168,12 @@ async function bootstrap(): Promise<void> {
     windowState.load().catch((err) => log.warn('window-state', err))
   ])
   for (const n of notices) log.warn(n)
+  // Входы на страницах удалённых сессий больше не нужны — пока их хранилища никто не открыл.
+  const sessionIds: string[] = []
+  walk(sessions.tree, (n) => {
+    if (n.type === 'session') sessionIds.push(n.id)
+  })
+  await removeStalePartitions(app.getPath('sessionData'), sessionIds).catch((err) => log.warn('Partitions', err))
 
   const sshDeps = {
     secrets,
@@ -187,6 +210,20 @@ async function bootstrap(): Promise<void> {
   })
   const hub = monitor
   const proxyService = new ProxyService({ proxies, secrets, findSession: (id) => sessions.find(id), manager })
+  const diagnostics = new Diagnostics({
+    findSession: (id) => sessions.find(id),
+    findProxy: (id) => proxies.find(id),
+    proxyPassword: (id) => secrets.getProxyPassword(id),
+    manager
+  })
+
+  const web = new WebPanels({
+    clientFor: (id) => manager.readyClient(id),
+    sessionOfConn: (ownerId, connId) => manager.sessionOf(ownerId, connId),
+    host: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null),
+    devTools: isDev || process.env.TERMION_DEVTOOLS === '1'
+  })
+  webPanels = web
 
   const dragOut = new DragOutService({
     resolve: (owner, connId) => ({ fs: manager.remoteFs(owner, connId), transfers: manager.transfers(owner, connId) })
@@ -232,7 +269,10 @@ async function bootstrap(): Promise<void> {
     monitor: hub,
     history,
     usage,
-    proxies: proxyService
+    proxies: proxyService,
+    diagnostics,
+    web,
+    transfer: new TransferService({ sessions, macros, proxies, settings, knownHosts, secrets, appVersion: app.getVersion() })
   })
 
   const win = createMainWindow({
@@ -258,6 +298,7 @@ async function bootstrap(): Promise<void> {
   win.on('close', (event) => {
     if (sessionEnding) {
       hub.dispose()
+      web.disposeAll()
       manager.disposeAll()
       void history.flush()
       return
@@ -273,6 +314,7 @@ async function bootstrap(): Promise<void> {
         return
       }
       hub.dispose()
+      web.disposeAll()
       manager.disposeAll()
       await flushAll()
       win.destroy()
@@ -288,6 +330,7 @@ async function bootstrap(): Promise<void> {
   win.webContents.on('render-process-gone', (_e, details) => {
     log.error(`Процесс окна завершился: ${details.reason}`)
     closeDecision?.(true) // если ждали ответа о закрытии — ответа уже не будет
+    web.disposeAll()
     manager.disposeOwner(win.webContents.id)
     if (details.reason !== 'clean-exit' && !win.isDestroyed()) win.webContents.reload()
   })

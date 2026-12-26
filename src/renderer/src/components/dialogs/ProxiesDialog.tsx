@@ -9,7 +9,7 @@ import { api, errorText } from '../../api'
 import { plural } from '../../format'
 import { closeDialog, copyText, openDialog, showMenu, toast } from '../../store/actions'
 import { useApp } from '../../store/app'
-import { forgetProxy, proxyAddress, proxySchemes, proxyUrl, proxyUsers, removeProxy } from '../../store/proxies'
+import { forgetProxy, proxyAddress, proxySchemes, proxyUrl, proxyUrlMasked, proxyUsers, removeProxy } from '../../store/proxies'
 import { Icon } from '../Icon'
 import { Modal } from './Modal'
 
@@ -133,39 +133,46 @@ function ProxyCard({ proxy, check, onCheck }: { proxy: ProxyItem; check: Check |
 
   const copyMenu = (e: MouseEvent<HTMLButtonElement>) => {
     const r = e.currentTarget.getBoundingClientRect()
-    const withSecret = async (scheme: 'socks5' | 'http') => {
+    const reveal = async (): Promise<string | null> => {
       try {
         const pw = await api.proxies.reveal(proxy.id)
-        copyText(proxyUrl(proxy, scheme, pw ?? ''), 'Адрес с логином и паролем скопирован')
+        if (!pw) toast('Пароль этого прокси не сохранён', 'error')
+        return pw
       } catch (err) {
         toast(errorText(err), 'error')
+        return null
       }
     }
-    const copyPassword = async () => {
-      try {
-        const pw = await api.proxies.reveal(proxy.id)
-        if (pw) copyText(pw, 'Пароль скопирован')
-        else toast('Пароль не сохранён', 'error')
-      } catch (err) {
-        toast(errorText(err), 'error')
-      }
-    }
+    const schemes = proxySchemes(proxy)
+    const withLogin = !!proxy.username && proxy.hasPassword
     showMenu(r.left, r.bottom + 4, [
-      ...proxySchemes(proxy).map((scheme) => ({
+      // Ссылка целиком — то, что нужно чаще всего: вставил в программу или браузер, и всё.
+      ...(withLogin
+        ? [
+            ...schemes.map((scheme) => ({
+              label: proxyUrlMasked(proxy, scheme),
+              hint: 'целиком',
+              icon: 'key' as const,
+              onSelect: () =>
+                void reveal().then((pw) => pw && copyText(proxyUrl(proxy, scheme, pw), `Ссылка ${KIND_LABEL[scheme]} с логином и паролем скопирована`))
+            })),
+            'separator' as const
+          ]
+        : []),
+      ...schemes.map((scheme) => ({
         label: proxyUrl(proxy, scheme),
+        hint: withLogin ? 'без пароля' : undefined,
         icon: 'copy' as const,
-        onSelect: () => copyText(proxyUrl(proxy, scheme), 'Адрес прокси скопирован')
+        onSelect: () => copyText(proxyUrl(proxy, scheme), `Адрес ${KIND_LABEL[scheme]} скопирован`)
       })),
+      { label: `Адрес и порт: ${proxyAddress(proxy)}`, icon: 'globe' as const, onSelect: () => copyText(proxyAddress(proxy), 'Адрес и порт скопированы') },
       ...(proxy.username
         ? [
             'separator' as const,
-            ...proxySchemes(proxy).map((scheme) => ({
-              label: `${KIND_LABEL[scheme]} с логином и паролем`,
-              icon: 'key' as const,
-              onSelect: () => void withSecret(scheme)
-            })),
             { label: `Логин: ${proxy.username}`, icon: 'agent' as const, onSelect: () => copyText(proxy.username, 'Логин скопирован') },
-            { label: 'Пароль', icon: 'lock' as const, onSelect: () => void copyPassword() }
+            ...(proxy.hasPassword
+              ? [{ label: 'Пароль', icon: 'lock' as const, onSelect: () => void reveal().then((pw) => pw && copyText(pw, 'Пароль скопирован')) }]
+              : [])
           ]
         : [])
     ])

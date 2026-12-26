@@ -11,6 +11,7 @@ import { LocalTerminal } from '../local/localTerminal'
 import type { ShellSpec } from '../local/shells'
 import { RemoteFs, RemoteFsError } from './remoteFs'
 import { ServerProbe } from './serverStats'
+import { ServerServices } from './services'
 import { SshSession, type SshDeps } from './session'
 import { TransferManager } from './transfers'
 import { TunnelSet } from './tunnels'
@@ -48,6 +49,8 @@ interface Connection {
   fs: RemoteFs | null
   transfers: TransferManager | null
   probe: ServerProbe | null
+  /** Службы и Docker сервера (появляются при первом обращении). */
+  services?: ServerServices
   /** Туннели подключения (появляются после входа). */
   tunnels: TunnelSet | null
 }
@@ -211,6 +214,15 @@ export class ConnectionManager {
     return conn.probe.sample(mode)
   }
 
+  /** Службы и Docker сервера вкладки (тем же подключением, отдельными каналами). */
+  services(ownerId: number, connId: unknown): ServerServices {
+    const conn = this.get(ownerId, connId)
+    const client = conn?.ssh?.readyClient
+    if (!conn || !client) throw new Error('Нет подключения к серверу.')
+    conn.services ??= new ServerServices(client)
+    return conn.services
+  }
+
   /** Открытая вкладка с этим сервером — через её подключение обзор берёт сведения без второго входа. */
   tabSource(sessionId: string): { client: Client; probe: ServerProbe } | null {
     for (const conn of this.conns.values()) {
@@ -220,6 +232,28 @@ export class ConnectionManager {
       return { client, probe: conn.probe }
     }
     return null
+  }
+
+  /** Сервер вкладки-терминала этого окна — только если подключение готово. */
+  sessionOf(ownerId: number, connId: unknown): string | null {
+    const conn = this.get(ownerId, connId)
+    return conn?.sessionId && conn.ssh?.readyClient ? conn.sessionId : null
+  }
+
+  /** Готовое подключение любой вкладки этого сервера (для веб-панелей: вкладок может быть несколько). */
+  readyClient(sessionId: string): Client | null {
+    for (const conn of this.conns.values()) {
+      const client = conn.sessionId === sessionId ? conn.ssh?.readyClient : null
+      if (client) return client
+    }
+    return null
+  }
+
+  /** Серверы, к которым сейчас есть готовое подключение вкладки (id сессий, без повторов). */
+  openServers(): string[] {
+    const out = new Set<string>()
+    for (const conn of this.conns.values()) if (conn.sessionId && conn.ssh?.readyClient) out.add(conn.sessionId)
+    return [...out]
   }
 
   /**
@@ -377,6 +411,7 @@ export class ConnectionManager {
   private release(connId: string): void {
     const conn = this.conns.get(connId)
     if (conn) {
+      conn.services?.dispose()
       conn.tunnels?.dispose()
       conn.transfers?.cancelAll()
       conn.fs?.dispose()

@@ -1,7 +1,7 @@
 {
   "name": "termion",
   "productName": "Termion",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Лёгкий SSH-клиент для Windows: сессии, терминал, файлы и макросы",
   "author": "Termion",
   "private": true,

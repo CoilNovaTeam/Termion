@@ -18,7 +18,9 @@ import {
 } from '../store/actions'
 import { getState, isTerminal, useApp, type TerminalTab } from '../store/app'
 import { isOnDashboard, toggleDashboard } from '../store/dashboard'
-import { routeLabel } from '../store/proxies'
+import { fallbackLabel, routeLabel } from '../store/proxies'
+import { openServices } from '../store/services'
+import { openWebLink } from '../store/web'
 import { Icon } from './Icon'
 
 type DropPos = 'before' | 'after' | 'inside'
@@ -165,6 +167,15 @@ export function SessionsPanel() {
         { label: 'Дублировать', icon: 'duplicate', onSelect: () => void duplicateSession(node.id) },
         { label: 'Копировать адрес', icon: 'copy', onSelect: () => copyText(`${node.username}@${node.host}`, 'Адрес скопирован') },
         { label: 'Туннели…', icon: 'tunnel', onSelect: () => openDialog({ type: 'tunnels', sessionId: node.id }) },
+        { label: 'Диагностика подключения…', icon: 'pulse', onSelect: () => openDialog({ type: 'diagnose', sessionId: node.id }) },
+        ...(() => {
+          const s = getState()
+          const live = s.tabs.find((t) => isTerminal(t) && !t.local && t.sessionId === node.id && t.state === 'connected')
+          return live ? [{ label: 'Службы и Docker', icon: 'stack' as const, onSelect: () => openServices(live.id) }] : []
+        })(),
+        { label: 'Веб-панель…', icon: 'browser', onSelect: () => openDialog({ type: 'web', sessionId: node.id }) },
+        // Сохранённые панели — сразу в меню (первые несколько).
+        ...(node.web ?? []).slice(0, 5).map((link) => ({ label: `Открыть «${link.name}»`, icon: 'starOn' as const, onSelect: () => openWebLink(node.id, link) })),
         { label: 'Создать прокси на этом сервере…', icon: 'globe', onSelect: () => openDialog({ type: 'proxy-create', sessionId: node.id }) },
         { label: 'Новый макрос для сессии…', icon: 'bolt', onSelect: () => openDialog({ type: 'macro', editId: null, scope: { type: 'some', local: false, folders: [], sessions: [node.id] } }) },
         ...(getState().settings.dashboard.enabled
@@ -356,7 +367,7 @@ export function SessionsPanel() {
               style={{ '--d': row.depth } as CSSProperties}
               title={
                 n.type === 'session'
-                  ? `${mark ? `${MARK_LABELS[mark]} сервер · ` : ''}${n.username}@${n.host}:${n.port}${n.via ? ` · ${routeLabel(n, tree, proxies)}` : ''} — двойной клик, чтобы подключиться`
+                  ? `${mark ? `${MARK_LABELS[mark]} сервер · ` : ''}${n.username}@${n.host}:${n.port}${n.via ? ` · ${routeLabel(n, tree, proxies)}` : ''}${n.fallback ? ` · ${fallbackLabel(n, tree, proxies)}` : ''} — двойной клик, чтобы подключиться`
                   : mark && n.mark
                     ? `Метка папки: ${MARK_LABELS[mark].toLowerCase()}`
                     : undefined

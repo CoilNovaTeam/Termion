@@ -70,7 +70,15 @@ const PATHS = {
   bell: '<path d="M4 11.2V7.4a4 4 0 0 1 8 0v3.8l1.2 1.3H2.8z"/><path d="M6.6 13.8a1.5 1.5 0 0 0 2.8 0"/>',
   command: '<rect x="2" y="3" width="12" height="10" rx="1.8"/><path d="M4.8 6.4L7 8.2 4.8 10M8.6 10.2h2.8"/>',
   keyboard: '<rect x="1.5" y="4" width="13" height="8.5" rx="1.6"/><path d="M4 6.7h.01M6.3 6.7h.01M8.6 6.7h.01M10.9 6.7h.01M4.6 9h.01M11.4 9h.01M6.4 10h3.2"/>',
-  tag: '<path d="M2.4 2.4h5.3l6 6-5.3 5.3-6-6z"/><circle cx="5.4" cy="5.4" r="1"/>'
+  tag: '<path d="M2.4 2.4h5.3l6 6-5.3 5.3-6-6z"/><circle cx="5.4" cy="5.4" r="1"/>',
+  pulse: '<path d="M1.6 8.4h2.8l1.7-4.2 3 8 1.9-5.2.9 1.4h2.5"/>',
+  stop: '<rect x="4" y="4" width="8" height="8" rx="1.4"/>',
+  stack: '<path d="M8 2.2l5.6 2.9L8 8 2.4 5.1z"/><path d="M2.4 8L8 10.9 13.6 8M2.4 10.9L8 13.8l5.6-2.9"/>',
+  browser: '<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.6"/><path d="M1.8 5.7h12.4"/><path d="M4.1 4.15h.01M5.9 4.15h.01"/>',
+  back: '<path d="M13 8H3.6M7.3 4.3L3.6 8l3.7 3.7"/>',
+  forward: '<path d="M3 8h9.4M8.7 4.3L12.4 8l-3.7 3.7"/>',
+  star: '<path d="M8 2.1l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6z"/>',
+  starOn: '<path d="M8 2.1l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6z" fill="currentColor"/>'
 } as const
 
 export type IconName = keyof typeof PATHS

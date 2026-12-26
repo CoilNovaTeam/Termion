@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { nodeMark } from '@shared/marks'
 import { routeProblem } from '@shared/route'
-import type { AuthMethod, SecretStatus, ServerMark, SessionNode, SessionRoute } from '@shared/types'
+import type { AuthMethod, SecretStatus, ServerMark, SessionFallback, SessionNode, SessionRoute } from '@shared/types'
 import { findSession, folders, walk } from '@shared/tree'
-import { normalizeHost, normalizeKeyPath, normalizeName, normalizePort, normalizeUsername } from '@shared/validate'
+import { normalizeHost, normalizeKeyPath, normalizeName, normalizePort, normalizeUsername, sameRoute } from '@shared/validate'
 import { api, errorText } from '../../api'
 import { closeDialog, openDialog, openSession, saveSession, toast, type PasswordChange } from '../../store/actions'
 import { useApp } from '../../store/app'
@@ -50,6 +50,8 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
   const [routeKind, setRouteKind] = useState<'direct' | SessionRoute['type']>(existing?.via?.type ?? 'direct')
   const [proxyId, setProxyId] = useState(existing?.via?.type === 'proxy' ? existing.via.proxyId : (proxies[0]?.id ?? ''))
   const [jumpId, setJumpId] = useState(existing?.via?.type === 'jump' ? existing.via.sessionId : '')
+  const [fallbackOn, setFallbackOn] = useState(!!existing?.fallback)
+  const [fallbackKey, setFallbackKey] = useState(routeKey(existing?.fallback))
   // Через какие серверы можно подключаться: все, кроме этой сессии и тех, что сами идут через неё (петля).
   const jumpOptions = useMemo(() => {
     const all: SessionNode[] = []
@@ -97,7 +99,17 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
       : routeKind === 'jump' && jumpOptions.some((o) => o.session.id === jumpId && !o.problem)
         ? { type: 'jump', sessionId: jumpId }
         : undefined
+  // Запасной путь: любой, кроме основного (и кроме серверов, через которые получится петля).
+  const fallbackChoices: Array<{ key: string; label: string; group: 'direct' | 'proxy' | 'jump'; route: SessionFallback }> = [
+    ...(via ? [{ key: 'direct', label: 'Напрямую', group: 'direct' as const, route: { type: 'direct' } as const }] : []),
+    ...proxies.map((p) => ({ key: `proxy:${p.id}`, label: `${p.name} — ${proxyAddress(p)}`, group: 'proxy' as const, route: { type: 'proxy', proxyId: p.id } as const })),
+    ...jumpOptions
+      .filter((o) => !o.problem)
+      .map(({ session: o }) => ({ key: `jump:${o.id}`, label: `${o.name} — ${o.username}@${o.host}`, group: 'jump' as const, route: { type: 'jump', sessionId: o.id } as const }))
+  ].filter((c) => !sameRoute(c.route, via))
+  const fallback = fallbackOn ? fallbackChoices.find((c) => c.key === fallbackKey)?.route : undefined
   const errors = {
+    fallback: fallbackOn && !fallback ? (fallbackChoices.length ? 'Выберите запасной путь' : 'Другого пути нет: добавьте прокси или ещё один сервер') : null,
     route:
       routeKind === 'proxy' && !via
         ? proxies.length
@@ -145,7 +157,8 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
           keyPath,
           onConnect: macros.some((m) => m.id === onConnect) ? onConnect : '',
           mark: mark === 'none' && !inherited ? undefined : mark,
-          via
+          via,
+          fallback
         },
         passwordChange()
       )
@@ -298,6 +311,44 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
           {show('route') && !(routeKind === 'proxy' && !proxies.length) && <span className="err">{errors.route}</span>}
         </div>
 
+        <div className={`fld${show('fallback') ? ' invalid' : ''}`}>
+          <label className="check">
+            <input type="checkbox" checked={fallbackOn} onChange={(e) => setFallbackOn(e.target.checked)} />
+            Если не получится — запасной путь
+          </label>
+          {fallbackOn && (
+            <>
+              <select aria-label="Запасной путь" value={fallback ? fallbackKey : ''} onChange={(e) => setFallbackKey(e.target.value)}>
+                <option value="">— выберите запасной путь —</option>
+                {fallbackChoices
+                  .filter((c) => c.group === 'direct')
+                  .map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.label}
+                    </option>
+                  ))}
+                {(['proxy', 'jump'] as const).map((group) => {
+                  const items = fallbackChoices.filter((c) => c.group === group)
+                  return items.length ? (
+                    <optgroup key={group} label={group === 'proxy' ? 'Через прокси' : 'Через сервер'}>
+                      {items.map((c) => (
+                        <option key={c.key} value={c.key}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null
+                })}
+              </select>
+              <span className="hint-text">
+                Если основным путём сервер не ответит (таймаут, порт закрыт, прокси или промежуточный сервер недоступны), Termion подождёт его недолго и сразу попробует запасной. Ошибка
+                пароля или ключа запасной путь не включает.
+              </span>
+              {show('fallback') && <span className="err">{errors.fallback}</span>}
+            </>
+          )}
+        </div>
+
         <div className="fld">
           <span className="fld-label">Вход</span>
           <div className="seg" role="radiogroup">
@@ -439,4 +490,11 @@ export function SessionDialog({ editId, parentId }: { editId: string | null; par
       </form>
     </Modal>
   )
+}
+
+/** Ключ пути для выпадающего списка: direct, proxy:<id> или jump:<id>; '' — не задан. */
+function routeKey(route: SessionFallback | undefined): string {
+  if (!route) return ''
+  if (route.type === 'direct') return 'direct'
+  return route.type === 'proxy' ? `proxy:${route.proxyId}` : `jump:${route.sessionId}`
 }

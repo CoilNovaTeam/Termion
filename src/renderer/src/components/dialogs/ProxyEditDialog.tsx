@@ -1,13 +1,13 @@
 // Добавить свой прокси или изменить сохранённый: адрес, вид, логин и пароль, проверка
 // с этого компьютера и какие сессии подключать через него.
 
-import { useMemo, useState, type FormEvent } from 'react'
-import type { ProxyCheckResult, ProxyKind } from '@shared/types'
-import { normalizeHost, normalizeName, normalizePort, normalizeProxyUser, proxyPasswordProblem } from '@shared/validate'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import type { ProxyCheckResult, ProxyItem, ProxyKind } from '@shared/types'
+import { managedProxyPasswordProblem, normalizeHost, normalizeName, normalizePort, normalizeProxyUser, proxyPasswordProblem } from '@shared/validate'
 import { api, errorText } from '../../api'
 import { closeDialog, openDialog, toast } from '../../store/actions'
-import { useApp } from '../../store/app'
-import { proxyUsers, saveProxy, setRoutes } from '../../store/proxies'
+import { isTerminal, useApp } from '../../store/app'
+import { addCreatedProxy, generateProxyPassword, proxyUsers, saveProxy, setRoutes } from '../../store/proxies'
 import { Icon } from '../Icon'
 import { SessionPicker } from '../SessionPicker'
 import { Modal } from './Modal'
@@ -88,8 +88,9 @@ export function ProxyEditDialog({ editId, back }: { editId: string | null; back?
     kind,
     host: h ?? host,
     port: p ?? 0,
-    username: u ?? '',
-    password: keepPassword || !u ? null : password
+    // У прокси на сервере логин и пароль меняются на сервере (ManagedLogin) — здесь берём текущие.
+    username: managed && existing ? existing.username : (u ?? ''),
+    password: managed || keepPassword || !u ? null : password
   })
 
   const runCheck = async () => {
@@ -194,13 +195,8 @@ export function ProxyEditDialog({ editId, back }: { editId: string | null; back?
         </div>
         {show('port') && <span className="err" style={{ marginTop: -6, fontSize: 11.5, color: 'var(--err)' }}>{errors.port}</span>}
 
-        {managed ? (
-          <p className="note">
-            <Icon name="lock" />
-            <span>
-              Логин <code>{existing?.username}</code> и пароль заданы на сервере (там хранится только их хеш). Чтобы сменить их, создайте прокси заново.
-            </span>
-          </p>
+        {managed && existing ? (
+          <ManagedLogin proxy={existing} />
         ) : (
           <div className="row2">
             <label className={`fld grow${show('username') ? ' invalid' : ''}`}>
@@ -255,5 +251,146 @@ export function ProxyEditDialog({ editId, back }: { editId: string | null; back?
         <button type="submit" hidden />
       </form>
     </Modal>
+  )
+}
+
+/**
+ * Логин и пароль прокси Termion: заданы на сервере (там только их хеш). Смена — тоже на сервере:
+ * Termion перезаписывает настройки службы и перезапускает её.
+ */
+function ManagedLogin({ proxy }: { proxy: ProxyItem }) {
+  const through = useApp((s) => s.tabs.filter((t) => isTerminal(t) && t.state === 'connected' && t.via?.type === 'proxy' && t.via.proxyId === proxy.id).length)
+  const [open, setOpen] = useState(false)
+  const [username, setUsername] = useState(proxy.username || 'termion')
+  const [password, setPassword] = useState(() => generateProxyPassword())
+  const [showPassword, setShowPassword] = useState(false)
+  const [sudo, setSudo] = useState<string | null>(null)
+  const [touched, setTouched] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const openRef = useRef<HTMLButtonElement>(null)
+  const wasOpen = useRef(false)
+  // Панель закрылась (сменили или отменили) — фокус обратно на кнопку, чтобы окно слушало Esc и Tab.
+  useEffect(() => {
+    if (!open && wasOpen.current) openRef.current?.focus()
+    wasOpen.current = open
+  }, [open])
+
+  const u = normalizeProxyUser(username)
+  const errors = {
+    username: u ? null : 'Логин без пробелов и двоеточия',
+    password: managedProxyPasswordProblem(password)
+  }
+
+  const submit = async () => {
+    setTouched(true)
+    if (busy || errors.username || errors.password || !u) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await api.proxies.changeLogin({ id: proxy.id, username: u, password, ...(sudo !== null ? { sudoPassword: sudo } : {}) })
+      if (res.problem === 'sudo-password' || res.problem === 'sudo-wrong') {
+        setSudo('')
+        setError(res.message)
+        return
+      }
+      if (res.problem || !res.proxy) {
+        setError(res.message ?? 'Не удалось сменить логин и пароль.')
+        return
+      }
+      addCreatedProxy(res.proxy)
+      toast('Логин и пароль прокси сменены на сервере', 'success')
+      setOpen(false)
+      setSudo(null)
+      setTouched(false)
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+  // Enter в полях панели — сменить, а не сохранить всё окно.
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    void submit()
+  }
+
+  if (!open) {
+    return (
+      <div className="note px-login">
+        <Icon name="lock" />
+        <span>
+          Логин <code>{proxy.username}</code>, пароль задан на сервере (там хранится только хеш).
+        </span>
+        <button type="button" ref={openRef} className="btn sm" onClick={() => setOpen(true)}>
+          Сменить логин и пароль…
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="px-change" role="group" aria-label="Смена логина и пароля прокси">
+      <div className="row2">
+        <label className={`fld grow${touched && errors.username ? ' invalid' : ''}`}>
+          <span>Новый логин</span>
+          <input className="mono" value={username} onChange={(e) => setUsername(e.target.value)} onKeyDown={onKey} spellCheck={false} autoComplete="off" />
+          {touched && errors.username && <span className="err">{errors.username}</span>}
+        </label>
+        <label className={`fld grow${touched && errors.password ? ' invalid' : ''}`}>
+          <span>Новый пароль</span>
+          <div className="pw">
+            <input
+              className="mono"
+              type={showPassword ? 'text' : 'password'}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={onKey}
+              autoComplete="new-password"
+              spellCheck={false}
+            />
+            <button type="button" className="icon-btn" style={{ width: 32, height: 32 }} title={showPassword ? 'Скрыть' : 'Показать'} onClick={() => setShowPassword((v) => !v)}>
+              <Icon name={showPassword ? 'eyeOff' : 'eye'} />
+            </button>
+            <button type="button" className="icon-btn" style={{ width: 32, height: 32 }} title="Новый случайный пароль" onClick={() => setPassword(generateProxyPassword())}>
+              <Icon name="refresh" />
+            </button>
+          </div>
+          {touched && errors.password && <span className="err">{errors.password}</span>}
+        </label>
+      </div>
+      {sudo !== null && (
+        <label className="fld">
+          <span>Пароль sudo на сервере</span>
+          <input type="password" value={sudo} onChange={(e) => setSudo(e.target.value)} onKeyDown={onKey} autoFocus autoComplete="off" />
+          <span className="hint-text">Нужен один раз, для перезапуска службы. Termion его не сохраняет.</span>
+        </label>
+      )}
+      <p className={`note${through ? ' warn' : ''}`}>
+        <Icon name={through ? 'warn' : 'info'} />
+        <span>
+          {through
+            ? `Служба прокси на сервере перезапустится, и ${through === 1 ? 'открытая через него вкладка оборвётся' : `открытые через него вкладки (${through}) оборвутся`} — переподключите их (Ctrl+Shift+R).`
+            : 'Служба прокси на сервере перезапустится на секунду; подключения через него в этот момент оборвутся.'}{' '}
+          Новый пароль Termion сохранит сам — менять его в сессиях не нужно.
+        </span>
+      </p>
+      {error && (
+        <p className="note danger" style={{ whiteSpace: 'pre-line' }}>
+          <Icon name="warn" />
+          <span>{error}</span>
+        </p>
+      )}
+      <div className="px-change-actions">
+        <button type="button" className="btn" disabled={busy} onClick={() => setOpen(false)}>
+          Отмена
+        </button>
+        <button type="button" className="btn primary" disabled={busy} onClick={() => void submit()}>
+          <Icon name={busy ? 'refresh' : 'check'} className={busy ? 'spin' : undefined} />
+          {busy ? 'Меняю на сервере…' : 'Сменить на сервере'}
+        </button>
+      </div>
+    </div>
   )
 }

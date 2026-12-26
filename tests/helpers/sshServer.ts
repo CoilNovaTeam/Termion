@@ -21,6 +21,11 @@ export const TEST_USER = 'tester'
 export const TEST_HOME = '/home/tester'
 
 export interface TestServerOptions {
+  /**
+   * Имена, известные только этому серверу (как адреса внутренней сети): direct-tcpip к ним
+   * идёт на указанный адрес. Так проверяется «с компьютера не дойти, а через сервер — можно».
+   */
+  hosts?: Record<string, string>
   /** Пароль, который принимает сервер (для password и keyboard-interactive). */
   password?: string
   /** Открытые ключи клиентов, которым разрешён вход. */
@@ -46,6 +51,47 @@ export interface TestServerOptions {
    * установки и удаления, а сам прокси запускает настоящий (termion-proxy.py) на 127.0.0.1.
    */
   proxyHost?: FakeProxyHost
+  /** Службы systemd, контейнеры Docker и журнал (для панели служб). Права — как в proxyHost. */
+  services?: FakeServices
+  /**
+   * Что «слушает» сервер — для поиска веб-панелей: вывод `ss -tlnp` и/или /proc/net/tcp.
+   * Сами порты — настоящие, на 127.0.0.1 компьютера (direct-tcpip идёт туда).
+   */
+  webListen?: { ss?: string; proc?: string }
+}
+
+export interface FakeUnit {
+  name: string
+  description: string
+  active: 'active' | 'inactive' | 'failed'
+  sub: string
+  enabled: string
+  /** Не запускается: start и restart заканчиваются ошибкой. */
+  broken?: boolean
+}
+
+export interface FakeContainer {
+  id: string
+  name: string
+  image: string
+  state: 'running' | 'exited'
+  status: string
+  ports?: string
+  logs?: string[]
+}
+
+export interface FakeServices {
+  units: FakeUnit[]
+  /** Контейнеры; undefined — Docker не установлен. */
+  containers?: FakeContainer[]
+  /** Docker доступен только с правами root (пользователь не в группе docker). */
+  dockerRootOnly?: boolean
+  /** Журнал служб: имя → строки. */
+  journal?: Record<string, string[]>
+  /** Журнал систем виден только root. */
+  journalRootOnly?: boolean
+  /** Что выполнялось: «systemctl restart nginx.service root». */
+  log: string[]
 }
 
 export interface FakeProxyHost {
@@ -118,6 +164,7 @@ export const PROXY_SCRIPT = fileURLToPath(new URL('../../src/main/proxy/termion-
 // Те же пометки, что в src/main/proxy/provision.ts (сверяются в tests/proxy.test.ts).
 export const FAKE_INSTALL_MARK = '# termion-proxy install'
 export const FAKE_REMOVE_MARK = '# termion-proxy remove'
+export const FAKE_CHANGE_MARK = '# termion-proxy change'
 export const FAKE_SUDO_CHECK = "sudo -k -S -p '' -v"
 export const FAKE_SUDO_RUN = "sudo -k -S -p '' sh -s"
 
@@ -243,6 +290,27 @@ async function fakeProxyRemove(script: string, root: boolean, proxies: Map<strin
   return '@@STEP remove\n@@DONE\n'
 }
 
+/** Смена логина и пароля: прокси перезапускается с новыми настройками (как systemctl restart). */
+async function fakeProxyChange(script: string, root: boolean, proxies: Map<string, PyProxy>): Promise<string> {
+  if (!root) return '@@FAIL not-root\n'
+  const unit = /^UNIT=(\S+)$/m.exec(script)?.[1]
+  const conf = /<<'(TERMION_CONF\w*)'\n([\s\S]*?)\n\1\n/.exec(script)?.[2]
+  const old = unit ? proxies.get(unit) : undefined
+  if (!unit || !conf || !old) return '@@FAIL missing\n'
+  await old.stop()
+  // Порт только что освободился — на Windows он иногда занят ещё мгновение.
+  for (let i = 0; ; i++) {
+    try {
+      proxies.set(unit, await startPyProxyWithConfig(conf))
+      break
+    } catch (err) {
+      if (i >= 10) return `@@STEP change\n@@LOG ${String((err as Error).message).split('\n')[0]}\n@@FAIL start\n`
+      await new Promise((r) => setTimeout(r, 200))
+    }
+  }
+  return '@@STEP change\n@@STEP restart\n@@DONE\n'
+}
+
 /** Команды, которыми Termion узнаёт права на «сервере» с proxyHost. null — не такая команда. */
 function fakePrivilegeCommand(command: string, stdin: string, host: FakeProxyHost): { code: number; out: string } | null {
   const uid = host.uid ?? 0
@@ -257,6 +325,122 @@ function fakePrivilegeCommand(command: string, stdin: string, host: FakeProxyHos
     return host.sudoPassword && line === host.sudoPassword ? { code: 0, out: '' } : { code: 1, out: 'Sorry, try again.\nsudo: 1 incorrect password attempt\n' }
   }
   return null
+}
+
+// ---------- службы и Docker (src/main/ssh/services.ts) ----------
+
+const SVC = '@@TSVC:'
+const SVC_SCRIPT = /^LC_ALL=C; export LC_ALL\n/
+
+function serviceLines(f: FakeServices): { units: string[]; files: string[] } {
+  return {
+    units: [
+      ...f.units.filter((u) => u.active !== 'inactive' || u.enabled !== 'disabled').map((u) => `${u.name} loaded ${u.active} ${u.sub} ${u.description}`),
+      // Как в настоящем systemd: ссылка на несуществующую службу.
+      'ghost.service not-found inactive dead ghost.service'
+    ],
+    files: f.units.map((u) => `${u.name} ${u.enabled} enabled`)
+  }
+}
+
+function dockerLines(f: FakeServices, root: boolean): { lines: string[]; rc: number } {
+  if (f.dockerRootOnly && !root) {
+    return {
+      lines: ['permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Get "http://%2Fvar%2Frun%2Fdocker.sock/v1.24/containers/json?all=1": dial unix /var/run/docker.sock: connect: permission denied'],
+      rc: 1
+    }
+  }
+  return {
+    lines: (f.containers ?? []).map((c) =>
+      JSON.stringify({ ID: c.id, Names: c.name, Image: c.image, State: c.state, Status: c.status, Ports: c.ports ?? '', Command: '"docker-entrypoint.sh"' })
+    ),
+    rc: 0
+  }
+}
+
+/** Ответ на скрипт панели служб; null — это не её скрипт. follow — журнал «следить». */
+export function fakeServicesRun(script: string, root: boolean, f: FakeServices): { out: string; code: number; follow?: string[] } | null {
+  // Скрипты панели служб: с метками @@TSVC или журнал (journalctl, docker logs). Сбор сведений о сервере — не наш.
+  if (!script.includes(SVC) && !(SVC_SCRIPT.test(script) && /^(?:exec )?(?:journalctl -u |docker logs )/m.test(script))) return null
+  const out: string[] = ['Welcome! (вывод .bashrc)']
+  const lines = script.split('\n')
+  const action = /^systemctl (start|stop|restart|enable|disable) -- '([^']+)' 2>&1$/m.exec(script)
+  const dockerAction = /^docker (start|stop|restart) '([a-f0-9]+)' 2>&1$/m.exec(script)
+  const journal = /^(?:exec )?journalctl -u '([^']+)' -n (\d+) --no-pager -o short-iso( -f)? 2>&1$/m.exec(script)
+  const dockerLogs = /^(?:exec )?docker logs --tail (\d+) --timestamps( -f)? '([a-f0-9]+)' 2>&1$/m.exec(script)
+
+  const marked = /^echo '@@TSVC:out'$/m.test(script)
+  if (marked) out.push(`${SVC}out`)
+  if (action) {
+    const [, verb, name] = action
+    f.log.push(`systemctl ${verb} ${name}${root ? ' root' : ''}`)
+    const unit = f.units.find((u) => u.name === name)
+    if (!root) out.push(`Failed to ${verb} ${name}: Interactive authentication required.`, `${SVC}rc 1`)
+    else if (!unit) out.push(`Failed to ${verb} ${name}: Unit ${name} not found.`, `${SVC}rc 5`)
+    else if ((verb === 'start' || verb === 'restart') && unit.broken) {
+      unit.active = 'failed'
+      unit.sub = 'failed'
+      out.push(`Job for ${name} failed because the control process exited with error code.`, `See "systemctl status ${name}" and "journalctl -xeu ${name}" for details.`, `${SVC}rc 1`)
+    } else {
+      if (verb === 'start' || verb === 'restart') Object.assign(unit, { active: 'active', sub: 'running' })
+      if (verb === 'stop') Object.assign(unit, { active: 'inactive', sub: 'dead' })
+      if (verb === 'enable') unit.enabled = 'enabled'
+      if (verb === 'disable') unit.enabled = 'disabled'
+      out.push(`${SVC}rc 0`)
+    }
+    return { out: out.join('\n') + '\n', code: 0 }
+  }
+  if (dockerAction) {
+    const [, verb, id] = dockerAction
+    f.log.push(`docker ${verb} ${id.slice(0, 12)}${root ? ' root' : ''}`)
+    const c = f.containers?.find((x) => x.id === id)
+    if (f.dockerRootOnly && !root) out.push('permission denied while trying to connect to the Docker daemon socket', `${SVC}rc 1`)
+    else if (!c) out.push(`Error response from daemon: No such container: ${id}`, `${SVC}rc 1`)
+    else {
+      if (verb === 'stop') Object.assign(c, { state: 'exited', status: 'Exited (0) 1 second ago' })
+      else Object.assign(c, { state: 'running', status: 'Up 1 second' })
+      out.push(id, `${SVC}rc 0`)
+    }
+    return { out: out.join('\n') + '\n', code: 0 }
+  }
+  if (journal) {
+    const [, name, n, follow] = journal
+    if (f.journalRootOnly && !root) {
+      out.push(
+        'Hint: You are currently not seeing messages from other users and the system.',
+        "      Users in groups 'adm', 'systemd-journal' can see all messages.",
+        '      Pass -q to turn off this notice.',
+        '-- No entries --'
+      )
+      return { out: out.join('\n') + '\n', code: 1 }
+    }
+    const all = f.journal?.[name] ?? ['-- No entries --']
+    const tail = all.slice(-Number(n))
+    return follow ? { out: out.join('\n') + '\n', code: 0, follow: tail } : { out: [...out, ...tail].join('\n') + '\n', code: 0 }
+  }
+  if (dockerLogs) {
+    const [, n, follow, id] = dockerLogs
+    const c = f.containers?.find((x) => x.id === id)
+    if (!c) return { out: [...out, `Error response from daemon: No such container: ${id}`].join('\n') + '\n', code: 1 }
+    const tail = (c.logs ?? []).slice(-Number(n))
+    return follow ? { out: out.join('\n') + '\n', code: 0, follow: tail } : { out: [...out, ...tail].join('\n') + '\n', code: 0 }
+  }
+  // Список (целиком или только Docker).
+  let i = 0
+  while (i < lines.length) {
+    const m = /^\s*echo '@@TSVC:(\w[\w-]*)'$/.exec(lines[i])
+    i++
+    if (!m) continue
+    const name = m[1]
+    if (name === 'units') out.push(`${SVC}units`, ...serviceLines(f).units)
+    else if (name === 'files') out.push(`${SVC}files`, ...serviceLines(f).files)
+    else if (name === 'docker') {
+      if (!f.containers) continue
+      const d = dockerLines(f, root)
+      out.push(`${SVC}docker`, ...d.lines, `${SVC}docker-rc ${d.rc}`)
+    } else if (name === 'end') out.push(`${SVC}end`)
+  }
+  return { out: out.join('\n') + '\n', code: 0 }
 }
 
 // ---------- «Linux» для сбора сведений о сервере ----------
@@ -679,10 +863,10 @@ function link(a: net.Socket | ServerChannel, b: net.Socket | ServerChannel): voi
  * tcpip-forward — слушать порт на «сервере» и отдавать соединения клиенту (ssh -R).
  * Порты сервера слушаются только на 127.0.0.1.
  */
-function serveForwarding(client: Connection): void {
+function serveForwarding(client: Connection, hosts: Record<string, string> = {}): void {
   const listeners = new Map<string, net.Server>()
   client.on('tcpip', (accept, reject, info) => {
-    const sock = net.connect(info.destPort, info.destIP)
+    const sock = net.connect(info.destPort, hosts[info.destIP] ?? info.destIP)
     let opened = false
     sock.once('connect', () => {
       opened = true
@@ -776,7 +960,7 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
       return ctx.reject(methods)
     })
     client.on('ready', () => {
-      serveForwarding(client)
+      serveForwarding(client, opts.hosts)
       client.on('session', (accept) => {
         let size = { cols: 80, rows: 24 }
         const session = accept()
@@ -832,9 +1016,42 @@ export async function startTestServer(opts: TestServerOptions = {}): Promise<Tes
               void fakeProxyInstall(script, host, root, state.proxies).then((out) => reply(out))
               return
             }
+            if (host && script.startsWith(FAKE_CHANGE_MARK)) {
+              void fakeProxyChange(script, root, state.proxies).then((out) => reply(out))
+              return
+            }
             if (host && script.startsWith(FAKE_REMOVE_MARK)) {
               void fakeProxyRemove(script, root, state.proxies).then((out) => reply(out))
               return
+            }
+            if (opts.webListen && script.includes('@@TWEB:ss')) {
+              const w = opts.webListen
+              return reply(`@@TWEB:ss\n${w.ss ?? ''}\n@@TWEB:proc\n${w.proc ?? ''}\n@@TWEB:end\n`)
+            }
+            if (opts.services) {
+              const svc = fakeServicesRun(script, root, opts.services)
+              if (svc?.follow) {
+                // «Следить»: сначала последние строки, потом новая строка каждые 150 мс — пока клиент не закроет канал.
+                let n = 0
+                let open = true
+                stream.write(svc.out + svc.follow.join('\n') + '\n')
+                const timer = setInterval(() => {
+                  if (!open) return
+                  try {
+                    stream.write(`2026-01-01T00:00:${String(n % 60).padStart(2, '0')}+0000 test follow line ${++n}\n`)
+                  } catch {
+                    open = false
+                  }
+                }, 150)
+                const stop = () => {
+                  open = false
+                  clearInterval(timer)
+                }
+                stream.on('close', stop)
+                stream.on('error', stop)
+                return
+              }
+              if (svc) return reply(svc.out, svc.code)
             }
             const output = fakeLinuxOutput(script, opts.fakeLinux)
             // Как настоящий sh: «sleep 0.5» в скрипте — ответ через полсекунды. Иначе вторые показания

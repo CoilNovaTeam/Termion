@@ -8,7 +8,7 @@ import type { Macro } from '@shared/types'
 import { api, errorText } from '../api'
 import * as terminals from '../terminal/registry'
 import { activateTab, confirmAction, terminalTab, toast } from './actions'
-import { getState, isEditor, isTerminal, setState, type AppState, type TerminalTab } from './app'
+import { getState, isEditor, isServices, isTerminal, isWeb, setState, type AppState, type TerminalTab } from './app'
 import { confirmMacro } from './safety'
 
 // ---------- хранение ----------
@@ -83,7 +83,7 @@ export function moveMacro(id: string, beforeId: string | null): void {
 export function macroTarget(s: Pick<AppState, 'tabs' | 'activeTabId'>): TerminalTab | null {
   const active = s.tabs.find((t) => t.id === s.activeTabId)
   if (isTerminal(active)) return active
-  if (isEditor(active)) {
+  if (isEditor(active) || isServices(active) || isWeb(active)) {
     const owner = s.tabs.find((t) => t.id === active.ownerId)
     return isTerminal(owner) ? owner : null
   }

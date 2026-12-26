@@ -128,6 +128,36 @@ export class SecretsStore {
     await this.file.save(this.data)
   }
 
+  /**
+   * Пароли из файла переноса: ставятся только там, где своего ещё нет (свои не заменяются).
+   * Возвращает, сколько записано.
+   */
+  async importMissing(list: {
+    sessions: Record<string, string>
+    proxies: Record<string, string>
+    keys: Record<string, string>
+  }): Promise<number> {
+    let count = 0
+    for (const [id, password] of Object.entries(list.sessions)) {
+      if (this.data.sessions[id]) continue
+      this.data.sessions[id] = { password: this.encrypt(password) }
+      count++
+    }
+    for (const [id, password] of Object.entries(list.proxies)) {
+      if (this.data.proxies[id]) continue
+      this.data.proxies[id] = { password: this.encrypt(password) }
+      count++
+    }
+    for (const [path, passphrase] of Object.entries(list.keys)) {
+      const id = keyPathId(path)
+      if (this.data.keys[id]) continue
+      this.data.keys[id] = { passphrase: this.encrypt(passphrase) }
+      count++
+    }
+    if (count) await this.file.save(this.data)
+    return count
+  }
+
   /** Удаляет пароли сессий, которых больше нет в списке. */
   async pruneSessions(existing: ReadonlySet<string>): Promise<void> {
     let changed = false

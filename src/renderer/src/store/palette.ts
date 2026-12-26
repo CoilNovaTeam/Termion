@@ -8,14 +8,18 @@ import { locate, walk } from '@shared/tree'
 import type { ThemeChoice } from '@shared/types'
 import type { IconName } from '../components/Icon'
 import { activateTab, closeTab, duplicateTab, openDialog, openLocal, openSession, reconnect, terminalTab, toast, updateSettings } from './actions'
-import { getState, isEditor, isTerminal, setState, useApp, type AppState, type TerminalTab } from './app'
+import { startImport } from './transfer'
+import { openServices, refreshServices } from './services'
+import { getState, isEditor, isServices, isTerminal, isWeb, setState, useApp, type AppState, type TerminalTab } from './app'
+import { openWebLink, webCommand } from './web'
+import { webLabel } from '@shared/web'
 import { showDashboard } from './dashboard'
 import { openFile, reloadFile } from './editors'
 import { macroTarget, macrosFor, runMacro } from './macros'
 import { openServerPanel } from './monitor'
 import { closeSplit, splitShown, splitWith, toggleBroadcast } from './split'
 
-export type PaletteGroup = 'Вкладки' | 'Недавние файлы' | 'Сессии' | 'Макросы' | 'Действия' | 'Тема'
+export type PaletteGroup = 'Вкладки' | 'Недавние файлы' | 'Сессии' | 'Веб-панели' | 'Макросы' | 'Действия' | 'Тема'
 
 export interface PaletteItem {
   id: string
@@ -80,6 +84,28 @@ export function paletteItems(s: AppState): PaletteItem[] {
         keywords: t.local ? t.local.name : t.host,
         run: () => activateTab(t.id)
       })
+    } else if (isWeb(t)) {
+      const owner = terminalTab(t.ownerId)
+      items.push({
+        id: `tab:${t.id}`,
+        group: 'Вкладки',
+        icon: 'browser',
+        label: t.title,
+        sub: `${webLabel(t.url)}${owner ? ` · ${owner.title}` : ''}`,
+        hint: t.id === s.activeTabId ? 'сейчас' : undefined,
+        keywords: t.url,
+        run: () => activateTab(t.id)
+      })
+    } else if (isServices(t)) {
+      items.push({
+        id: `tab:${t.id}`,
+        group: 'Вкладки',
+        icon: 'stack',
+        label: t.title,
+        sub: 'службы и Docker',
+        hint: t.id === s.activeTabId ? 'сейчас' : undefined,
+        run: () => activateTab(t.id)
+      })
     } else {
       const owner = terminalTab(t.ownerId)
       items.push({
@@ -129,6 +155,22 @@ export function paletteItems(s: AppState): PaletteItem[] {
     })
   })
 
+  // Сохранённые веб-панели серверов
+  walk(s.tree, (node) => {
+    if (node.type !== 'session' || !node.web) return
+    for (const link of node.web) {
+      items.push({
+        id: `web:${node.id}:${link.id}`,
+        group: 'Веб-панели',
+        icon: 'browser',
+        label: link.name,
+        sub: `${node.name} · ${webLabel(link.url)}`,
+        keywords: `${node.name} ${node.host} ${link.url}`,
+        run: () => openWebLink(node.id, link)
+      })
+    }
+  })
+
   // Макросы, видимые в активной вкладке
   for (const m of macrosFor(target, s)) {
     items.push({
@@ -154,16 +196,28 @@ export function paletteItems(s: AppState): PaletteItem[] {
   if (s.tree.length) act('proxy-create', 'globe', 'Создать прокси на сервере…', () => openDialog({ type: 'proxy-create', sessionId: null }))
   if (s.settings.dashboard.enabled && s.tree.length) act('dashboard', 'grid', 'Обзор серверов', showDashboard)
   act('settings', 'gear', 'Настройки', () => openDialog({ type: 'settings' }), 'Ctrl+,')
+  act('export', 'upload', 'Выгрузить данные в файл…', () => openDialog({ type: 'export' }), undefined, 'сессии, макросы, прокси, настройки — для другого компьютера')
+  act('import', 'download', 'Загрузить данные из файла…', () => void startImport(), undefined, 'из файла .termion')
   act('hotkeys', 'keyboard', 'Горячие клавиши', () => openDialog({ type: 'hotkeys' }), 'F1')
   if (active) {
-    act('reconnect', 'refresh', isEditor(active) ? 'Перечитать файл с сервера' : 'Переподключиться', () => (isEditor(active) ? reloadFile(active.id) : reconnect(active.id)), 'Ctrl+Shift+R')
+    if (isWeb(active)) {
+      act('reconnect', 'refresh', 'Обновить страницу', () => webCommand(active.id, 'reload'), 'F5')
+      act('web-find', 'search', 'Найти на странице', () => webCommand(active.id, 'find'), 'Ctrl+Shift+F')
+      act('web-address', 'edit', 'Перейти по адресу…', () => webCommand(active.id, 'address'), 'Ctrl+L')
+      act('duplicate', 'duplicate', 'Дублировать вкладку', () => duplicateTab(active.id), 'Ctrl+Shift+D')
+      act('web-more', 'browser', 'Другие страницы сервера…', () => openDialog({ type: 'web', sessionId: active.sessionId }))
+    } else if (isServices(active)) act('reconnect', 'refresh', 'Обновить список служб', () => refreshServices(active.id), 'Ctrl+Shift+R')
+    else act('reconnect', 'refresh', isEditor(active) ? 'Перечитать файл с сервера' : 'Переподключиться', () => (isEditor(active) ? reloadFile(active.id) : reconnect(active.id)), 'Ctrl+Shift+R')
     act('close', 'x', 'Закрыть вкладку', () => closeTab(active.id), 'Ctrl+Shift+W')
   }
   if (isTerminal(active)) {
     act('find', 'search', 'Найти в выводе терминала', () => setState({ termSearch: active.id }), 'Ctrl+Shift+F')
     act('duplicate', 'duplicate', 'Дублировать вкладку', () => duplicateTab(active.id), 'Ctrl+Shift+D')
     if (!active.local) {
+      if (active.state === 'connected') act('services', 'stack', 'Службы и Docker', () => openServices(active.id), undefined, 'запуск, остановка, журнал')
+      act('web', 'browser', 'Веб-панель сервера…', () => openDialog({ type: 'web', sessionId: active.sessionId }), undefined, 'страница, которая открыта только на сервере')
       act('tunnels', 'tunnel', 'Туннели…', () => openDialog({ type: 'tunnels', sessionId: active.sessionId }))
+      act('diagnose', 'pulse', 'Диагностика подключения…', () => openDialog({ type: 'diagnose', sessionId: active.sessionId }), undefined, 'почему не подключается и каким путём получится')
       if (active.state === 'connected') act('server', 'server', 'Сведения о сервере', openServerPanel)
     }
     const shown = splitShown(s) ?? [active.id]
@@ -212,7 +266,7 @@ export function matchScore(text: string, query: string): number {
   return i === q.length ? Math.max(1, 30 - gaps) : 0
 }
 
-const ORDER: PaletteGroup[] = ['Вкладки', 'Недавние файлы', 'Сессии', 'Макросы', 'Действия', 'Тема']
+const ORDER: PaletteGroup[] = ['Вкладки', 'Недавние файлы', 'Сессии', 'Веб-панели', 'Макросы', 'Действия', 'Тема']
 
 /** Пункты под запрос: без запроса — понемногу из каждой группы; «>» в начале — только действия. */
 export function filterPalette(items: PaletteItem[], raw: string): PaletteItem[] {
@@ -223,7 +277,7 @@ export function filterPalette(items: PaletteItem[], raw: string): PaletteItem[] 
     pool = items.filter((i) => i.group === 'Действия' || i.group === 'Тема')
   }
   if (!query) {
-    const limits: Record<PaletteGroup, number> = { Вкладки: 12, 'Недавние файлы': 5, Сессии: 8, Макросы: 6, Действия: 8, Тема: 0 }
+    const limits: Record<PaletteGroup, number> = { Вкладки: 12, 'Недавние файлы': 5, Сессии: 8, 'Веб-панели': 5, Макросы: 6, Действия: 8, Тема: 0 }
     if (raw.trim().startsWith('>')) {
       limits.Действия = 40
       limits.Тема = 20
